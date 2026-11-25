@@ -1,100 +1,99 @@
 //! archcast-proto: throwaway local prototype. NOT for distribution.
 //!
-//! share: captures the Wayland output with `grim` (wlroots screencopy, e.g. Hyprland)
-//!        and streams raw PPM frames to 127.0.0.1:7777.
-//! view:  connects to 127.0.0.1:7777 and pipes the frames into `ffplay`.
+//! share:  ONE long-lived `wf-recorder` process captures the Wayland output (wlr-screencopy),
+//!         encodes H.264 into MPEG-TS and streams it to 127.0.0.1:7777.
+//!         One process for the whole session => Hyprland asks for screencopy permission ONCE
+//!         ("Allow until the app exits"). The old grim loop spawned a new process per frame,
+//!         so Hyprland asked per frame.
+//! view:   connects and plays the stream in `ffplay`.
+//! record: connects and remuxes the stream (no re-encode) into an MP4.
 //!
 //! No network beyond loopback. No config, no telemetry, no persistence.
-//! Stop with Ctrl+C on the sharer, or close the viewer window.
 
 use std::env;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Command, Stdio};
-use std::thread::sleep;
+use std::process::{Child, Command, Stdio};
+use std::thread;
 use std::time::Duration;
 
 const ADDR: &str = "127.0.0.1:7777";
-const FPS_DELAY: Duration = Duration::from_millis(200); // ~5 fps, deliberately simple
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = env::args().collect();
     match args.get(1).map(String::as_str) {
-        Some("share") => share(args.get(2).and_then(|n| n.parse().ok())),
+        Some("share") => share(args.get(2).and_then(|s| s.parse().ok())),
         Some("view") => view(),
         Some("record") => record(args.get(2).map(String::as_str).unwrap_or("viewer.mp4")),
         _ => {
-            eprintln!("usage: archcast-proto <share [frames]|view|record [out.mp4]>");
+            eprintln!("usage: archcast-proto <share [seconds]|view|record [out.mp4]>");
             Ok(())
         }
     }
 }
 
-/// `max_frames`: stop cleanly after N frames (lets the test finalize the MP4 via EOF).
-fn share(max_frames: Option<u64>) -> io::Result<()> {
+/// `seconds`: stop cleanly after N seconds (SIGINT to wf-recorder => it flushes and exits => EOF).
+fn share(seconds: Option<u64>) -> io::Result<()> {
     let listener = TcpListener::bind(ADDR)?; // loopback only
     eprintln!("[share] listening on {ADDR} (loopback). Start the viewer now.");
-    let (stream, peer) = listener.accept()?;
-    eprintln!("[share] viewer connected from {peer}. Ctrl+C to stop.");
+    let (mut sock, peer) = listener.accept()?;
+    eprintln!("[share] viewer {peer} connected. Hyprland will ask ONCE: pick 'Allow until the app exits'.");
 
-    let mut out = BufWriter::new(stream);
-    let mut sent = 0u64;
-    loop {
-        if max_frames.is_some_and(|m| sent >= m) {
-            eprintln!("[share] sent {sent} frames, done");
-            return Ok(());
-        }
-        sent += 1;
-        let frame = Command::new("grim").args(["-t", "ppm", "-"]).output()?;
-        if !frame.status.success() {
-            return Err(io::Error::other("grim failed; is it installed and are you on wlroots/Hyprland?"));
-        }
-        // PPM is self-delimiting, so frames can be concatenated without extra framing.
-        out.write_all(&frame.stdout)?;
-        out.flush()?; // a write error here means the viewer went away
-        sleep(FPS_DELAY);
+    let mut rec = Command::new("wf-recorder")
+        .args([
+            "-y", "-r", "15",
+            "-c", "libx264", "-p", "preset=veryfast", "-p", "tune=zerolatency",
+            "-x", "yuv420p",
+            "-m", "mpegts", "-f", "/dev/stdout",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut src = rec.stdout.take().expect("wf-recorder stdout");
+
+    if let Some(s) = seconds {
+        let pid = rec.id().to_string();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(s));
+            let _ = Command::new("kill").args(["-INT", &pid]).status();
+        });
     }
+
+    let copied = io::copy(&mut src, &mut sock);
+    let _ = rec.wait();
+    eprintln!("[share] stopped ({} bytes sent)", copied.unwrap_or(0));
+    Ok(())
 }
 
 fn view() -> io::Result<()> {
-    let ffplay = Command::new("ffplay")
+    pump(Command::new("ffplay")
         .args(["-loglevel", "warning", "-window_title", "archcast-proto",
-               "-f", "image2pipe", "-framerate", "5", "-i", "-"])
+               "-fflags", "nobuffer", "-f", "mpegts", "-i", "-"])
         .stdin(Stdio::piped())
-        .spawn()?;
-    pump(ffplay)
+        .spawn()?)
 }
 
-/// Viewer that writes exactly what it receives to an MP4 (used by the automated test).
+/// Viewer that saves exactly what it receives (stream copy, no re-encode).
 fn record(out: &str) -> io::Result<()> {
-    let ffmpeg = Command::new("ffmpeg")
-        .args(["-loglevel", "warning", "-y", "-f", "image2pipe", "-framerate", "5", "-i", "-",
-               "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", out])
+    pump(Command::new("ffmpeg")
+        .args(["-loglevel", "warning", "-y", "-f", "mpegts", "-i", "-",
+               "-c", "copy", "-movflags", "+faststart", out])
         .stdin(Stdio::piped())
-        .spawn()?;
-    pump(ffmpeg)
+        .spawn()?)
 }
 
-fn pump(mut child: std::process::Child) -> io::Result<()> {
-    let stream = TcpStream::connect(ADDR)?;
+fn pump(mut child: Child) -> io::Result<()> {
+    let mut src = TcpStream::connect(ADDR)?;
     eprintln!("[view] connected to {ADDR}");
     let mut sink = child.stdin.take().expect("child stdin");
-    let mut ffplay = child;
-
-    let mut src = BufReader::new(stream);
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = src.read(&mut buf)?;
-        if n == 0 {
-            eprintln!("[view] sharer closed the stream");
-            break;
-        }
-        if sink.write_all(&buf[..n]).is_err() {
-            eprintln!("[view] window closed");
-            break;
+        match src.read(&mut buf)? {
+            0 => { eprintln!("[view] stream ended"); break; }
+            n => if sink.write_all(&buf[..n]).is_err() { eprintln!("[view] window closed"); break; },
         }
     }
-    drop(sink); // EOF to ffplay so it exits
-    ffplay.wait()?;
+    drop(sink); // EOF => ffmpeg finalizes the MP4
+    child.wait()?;
     Ok(())
 }

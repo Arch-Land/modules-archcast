@@ -1,0 +1,10 @@
+[package]
+name = "archcast-proto"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.97"
+description = "Throwaway local prototype: share + view a Wayland screen over loopback"
+license = "UNLICENSED"
+
+# Zero dependencies on purpose: the whole program is std + two external tools (grim, ffplay).
+[dependencies]

@@ -22,24 +22,30 @@ const ADDR: &str = "127.0.0.1:7777";
 fn main() -> io::Result<()> {
     let args: Vec<String> = env::args().collect();
     match args.get(1).map(String::as_str) {
-        Some("share") => share(args.get(2).and_then(|s| s.parse().ok())),
+        Some("share") => share(args.get(2).and_then(|s| s.parse().ok()), args.get(3).cloned()),
         Some("view") => view(),
         Some("record") => record(args.get(2).map(String::as_str).unwrap_or("viewer.mp4")),
         _ => {
-            eprintln!("usage: archcast-proto <share [seconds]|view|record [out.mp4]>");
+            eprintln!("usage: archcast-proto <share [seconds] [output]|view|record [out.mp4]>");
             Ok(())
         }
     }
 }
 
 /// `seconds`: stop cleanly after N seconds (SIGINT to wf-recorder => it flushes and exits => EOF).
-fn share(seconds: Option<u64>) -> io::Result<()> {
+/// `output`: monitor name (e.g. DP-1). Required on multi-monitor setups, else wf-recorder asks on stdin.
+fn share(seconds: Option<u64>, output: Option<String>) -> io::Result<()> {
     let listener = TcpListener::bind(ADDR)?; // loopback only
     eprintln!("[share] listening on {ADDR} (loopback). Start the viewer now.");
     let (mut sock, peer) = listener.accept()?;
     eprintln!("[share] viewer {peer} connected. Hyprland will ask ONCE: pick 'Allow until the app exits'.");
 
-    let mut rec = Command::new("wf-recorder")
+    let mut cmd = Command::new("wf-recorder");
+    if let Some(o) = &output {
+        cmd.args(["-o", o]);
+    }
+    let mut rec = cmd
+        .stdin(Stdio::null()) // never block on an interactive prompt
         .args([
             "-y", "-r", "15",
             "-c", "libx264", "-p", "preset=veryfast", "-p", "tune=zerolatency",

@@ -16,9 +16,13 @@ OUT="$HERE/out"
 : "${WAYLAND_DISPLAY:?run from your Hyprland session}"
 WL_SOCK="$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
 
-for t in bwrap wf-recorder ffmpeg alacritty cargo; do
-  command -v "$t" >/dev/null || { echo "missing: $t (pacman -S bubblewrap wf-recorder ffmpeg alacritty rust)"; exit 1; }
+for t in bwrap wf-recorder ffmpeg alacritty cargo hyprctl jq; do
+  command -v "$t" >/dev/null || { echo "missing: $t (pacman -S bubblewrap wf-recorder ffmpeg alacritty rust jq)"; exit 1; }
 done
+
+# Capture the focused monitor (where Alacritty opens). Override: OUTPUT=DP-1 ./run-test.sh
+OUTPUT=${OUTPUT:-$(hyprctl -j monitors | jq -r '.[] | select(.focused) | .name')}
+echo "capturing output: $OUTPUT"
 
 cargo build --release --locked --manifest-path "$HERE/Cargo.toml"
 rm -rf "$OUT" && mkdir -p "$OUT"
@@ -36,13 +40,13 @@ bwrap \
   --unshare-all --die-with-parent --new-session --cap-drop ALL --clearenv \
   --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib /lib64 --symlink usr/bin /bin \
   --ro-bind /etc/ld.so.cache /etc/ld.so.cache \
-  --proc /proc --dev /dev --dev-bind-try /dev/dri /dev/dri --tmpfs /tmp \
+  --proc /proc --dev /dev --dev-bind-try /dev/dri /dev/dri --ro-bind-try /sys/dev/char /sys/dev/char --ro-bind-try /sys/devices /sys/devices --tmpfs /tmp \
   --ro-bind "$BIN" /app/archcast-proto \
   --bind "$WL_SOCK" "/run/wl/$WAYLAND_DISPLAY" \
   --bind "$OUT" /out \
   --setenv PATH /usr/bin --setenv XDG_RUNTIME_DIR /run/wl --setenv WAYLAND_DISPLAY "$WAYLAND_DISPLAY" \
   /usr/bin/bash -c "
-    /app/archcast-proto share $DUR &
+    /app/archcast-proto share $DUR $OUTPUT &
     sleep 0.5
     /app/archcast-proto record /out/viewer.mp4
     wait

@@ -7,6 +7,7 @@
 #    - no new privileges, all namespaces unshared, dies with this script
 # 3. Leaves out/viewer.mp4 (what the viewer received) + out/frame-*.png snapshots.
 set -euo pipefail
+# Ctrl+C anywhere: everything in the sandbox dies with us (--die-with-parent).
 
 DUR=${DUR:-12}                 # seconds to record
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -15,8 +16,8 @@ OUT="$HERE/out"
 : "${WAYLAND_DISPLAY:?run from your Hyprland session}"
 WL_SOCK="$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
 
-for t in bwrap grim ffmpeg alacritty cargo; do
-  command -v "$t" >/dev/null || { echo "missing: $t (pacman -S bubblewrap grim ffmpeg alacritty rust)"; exit 1; }
+for t in bwrap wf-recorder ffmpeg alacritty cargo; do
+  command -v "$t" >/dev/null || { echo "missing: $t (pacman -S bubblewrap wf-recorder ffmpeg alacritty rust)"; exit 1; }
 done
 
 cargo build --release --locked --manifest-path "$HERE/Cargo.toml"
@@ -35,13 +36,13 @@ bwrap \
   --unshare-all --die-with-parent --new-session --cap-drop ALL --clearenv \
   --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib /lib64 --symlink usr/bin /bin \
   --ro-bind /etc/ld.so.cache /etc/ld.so.cache \
-  --proc /proc --dev /dev --tmpfs /tmp \
+  --proc /proc --dev /dev --dev-bind-try /dev/dri /dev/dri --tmpfs /tmp \
   --ro-bind "$BIN" /app/archcast-proto \
   --bind "$WL_SOCK" "/run/wl/$WAYLAND_DISPLAY" \
   --bind "$OUT" /out \
   --setenv PATH /usr/bin --setenv XDG_RUNTIME_DIR /run/wl --setenv WAYLAND_DISPLAY "$WAYLAND_DISPLAY" \
   /usr/bin/bash -c "
-    /app/archcast-proto share $((DUR*5)) &
+    /app/archcast-proto share $DUR &
     sleep 0.5
     /app/archcast-proto record /out/viewer.mp4
     wait

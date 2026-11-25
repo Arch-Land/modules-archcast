@@ -47,7 +47,7 @@ fn share(seconds: Option<u64>) -> io::Result<()> {
             "-m", "mpegts", "-f", "/dev/stdout",
         ])
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::inherit()) // show wf-recorder errors; never hide failures
         .spawn()?;
     let mut src = rec.stdout.take().expect("wf-recorder stdout");
 
@@ -59,9 +59,17 @@ fn share(seconds: Option<u64>) -> io::Result<()> {
         });
     }
 
-    let copied = io::copy(&mut src, &mut sock);
-    let _ = rec.wait();
-    eprintln!("[share] stopped ({} bytes sent)", copied.unwrap_or(0));
+    // Peek the first chunk: if wf-recorder printed text to stdout instead of video, show it.
+    let mut head = vec![0u8; 4096];
+    let n = src.read(&mut head)?;
+    if n > 0 && head[0] != 0x47 {
+        eprintln!("[share] WARNING: stream does not start with an MPEG-TS sync byte. First bytes as text:\n{}",
+                  String::from_utf8_lossy(&head[..n]));
+    }
+    sock.write_all(&head[..n])?;
+    let copied = io::copy(&mut src, &mut sock).unwrap_or(0) + n as u64;
+    let status = rec.wait()?;
+    eprintln!("[share] stopped ({copied} bytes sent), wf-recorder exit: {status}");
     Ok(())
 }
 

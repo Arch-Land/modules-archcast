@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Automated, sandboxed local test for archcast-proto.
+# 1. Opens Alacritty (outside the sandbox: it's your trusted terminal) echoing phrases.
+# 2. Runs share + record inside ONE bubblewrap sandbox:
+#    - own network namespace: only loopback exists, no route to the outside
+#    - read-only system, no $HOME, only the Wayland socket and ./out are exposed
+#    - no new privileges, all namespaces unshared, dies with this script
+# 3. Leaves out/viewer.mp4 (what the viewer received) + out/frame-*.png snapshots.
+set -euo pipefail
+
+DUR=${DUR:-12}                 # seconds to record
+HERE=$(cd "$(dirname "$0")" && pwd)
+BIN="$HERE/target/release/archcast-proto"
+OUT="$HERE/out"
+: "${WAYLAND_DISPLAY:?run from your Hyprland session}"
+WL_SOCK="$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+
+for t in bwrap grim ffmpeg alacritty cargo; do
+  command -v "$t" >/dev/null || { echo "missing: $t (pacman -S bubblewrap grim ffmpeg alacritty rust)"; exit 1; }
+done
+
+cargo build --release --locked --manifest-path "$HERE/Cargo.toml"
+rm -rf "$OUT" && mkdir -p "$OUT"
+
+# Visible phrases on screen, one per second, then the window stays until test ends.
+alacritty --title archcast-test -e bash -c '
+  for p in "archcast PoC: hello from the sharer" "phrase 2: loopback only, sandboxed" \
+           "phrase 3: no telemetry, no servers" "phrase 4: $(date -Is)" "phrase 5: done"; do
+    echo "$p"; sleep 2; done; sleep 30' &
+TERM_PID=$!
+trap 'kill $TERM_PID 2>/dev/null || true' EXIT
+sleep 1.5   # let the window map
+
+bwrap \
+  --unshare-all --die-with-parent --new-session --cap-drop ALL --clearenv \
+  --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib /lib64 --symlink usr/bin /bin \
+  --ro-bind /etc/ld.so.cache /etc/ld.so.cache \
+  --proc /proc --dev /dev --tmpfs /tmp \
+  --ro-bind "$BIN" /app/archcast-proto \
+  --bind "$WL_SOCK" "/run/wl/$WAYLAND_DISPLAY" \
+  --bind "$OUT" /out \
+  --setenv PATH /usr/bin --setenv XDG_RUNTIME_DIR /run/wl --setenv WAYLAND_DISPLAY "$WAYLAND_DISPLAY" \
+  /usr/bin/bash -c "
+    /app/archcast-proto share $((DUR*5)) &
+    sleep 0.5
+    /app/archcast-proto record /out/viewer.mp4
+    wait
+  "
+
+# Snapshots every 2 s from what the viewer received.
+ffmpeg -loglevel error -i "$OUT/viewer.mp4" -vf fps=0.5 "$OUT/frame-%02d.png"
+echo "done: $OUT/viewer.mp4 and $(ls "$OUT"/frame-*.png | wc -l) PNG snapshots"

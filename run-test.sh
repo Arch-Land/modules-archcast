@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Automated, sandboxed local test for archcast-proto.
+# Automated, sandboxed local test for archcast.
 # 1. Opens Alacritty (outside the sandbox: it's your trusted terminal) echoing phrases.
 # 2. Runs share + record inside ONE bubblewrap sandbox, talking over the real P2P link code
 #    (127.0.0.1 <-> 127.0.0.2, encrypted SRT, hole-punch logic):
@@ -12,7 +12,7 @@ set -euo pipefail
 
 DUR=${DUR:-12}                 # seconds to record
 HERE=$(cd "$(dirname "$0")" && pwd)
-BIN="$HERE/target/release/archcast-proto"
+BIN="$HERE/target/release/archcast"
 OUT="$HERE/out"
 : "${WAYLAND_DISPLAY:?run from your Hyprland session}"
 WL_SOCK="$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
@@ -42,15 +42,15 @@ bwrap \
   --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib /lib64 --symlink usr/bin /bin \
   --ro-bind /etc/ld.so.cache /etc/ld.so.cache \
   --proc /proc --dev /dev --dev-bind-try /dev/dri /dev/dri --ro-bind-try /sys/dev/char /sys/dev/char --ro-bind-try /sys/devices /sys/devices --tmpfs /tmp \
-  --ro-bind "$BIN" /app/archcast-proto \
+  --ro-bind "$BIN" /app/archcast \
   --bind "$WL_SOCK" "/run/wl/$WAYLAND_DISPLAY" \
   --bind "$OUT" /out \
   --setenv PATH /usr/bin --setenv XDG_RUNTIME_DIR /run/wl --setenv WAYLAND_DISPLAY "$WAYLAND_DISPLAY" \
   --setenv ARCHCAST_KEY "sandbox-test-key-$RANDOM$RANDOM" \
   /usr/bin/bash -c "
-    /app/archcast-proto share --bind 127.0.0.1 --peer 127.0.0.2 --seconds $DUR --output $OUTPUT &
+    /app/archcast share --bind 127.0.0.1 --peer 127.0.0.2 --seconds $DUR --output $OUTPUT &
     sleep 0.5
-    /app/archcast-proto record --bind 127.0.0.2 --peer 127.0.0.1 --out /out/viewer.mp4
+    /app/archcast record --bind 127.0.0.2 --peer 127.0.0.1 --out /out/viewer.mp4
     wait
   "
 

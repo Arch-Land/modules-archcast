@@ -1,10 +1,21 @@
 [package]
-name = "archcast-proto"
-version = "0.0.1"
+name = "archcast"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.97"
-description = "Closed-alpha prototype: direct P2P encrypted screen share (Windows/Wayland share, ffplay view)"
+description = "Closed-alpha prototype: direct P2P encrypted screen share between two people (Windows and Arch/Wayland)"
 license = "UNLICENSED"
 
-# Zero dependencies on purpose: std + external ffmpeg/ffplay (+ wf-recorder on Linux).
+# GUI: egui/eframe (OpenGL backend). Everything else is std + external ffmpeg/ffplay
+# (+ wf-recorder to share from Linux).
 [dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "clipboard", "links"] }
+
+[features]
+# Windows portable build: embed ffmpeg/ffplay. Set ARCHCAST_FFMPEG_ZIP to a zip with
+# ffmpeg.exe, ffplay.exe and their DLLs at the top level (CI does this).
+bundle-ffmpeg = []
+
+[profile.release]
+strip = true
+lto = "thin"

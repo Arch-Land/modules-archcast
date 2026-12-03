@@ -1,0 +1,218 @@
+name: build
+# Runs ONCE per pull request, right before merging, not on every commit:
+#   - add the label `run-ci` to the PR (remove + re-add it to run again), or
+#   - mark a draft PR "Ready for review", or
+#   - start it by hand (Actions > build > Run workflow).
+# It builds + tests everything and uploads the files as workflow artifacts.
+# Pushing a tag vX.Y.Z (matching Cargo.toml) does the same and publishes a GitHub Release with
+#   - archcast-X.Y.Z-x64.msi             (Windows installer)
+#   - archcast-X.Y.Z-portable.exe         (Windows, no install)
+#   - archcast-X.Y.Z-1-x86_64.pkg.tar.zst (Arch: sudo pacman -U <file>)
+on:
+  pull_request:
+    types: [labeled, ready_for_review]
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+# Third-party actions are pinned to full commit SHAs (tag in the comment) so a moved tag can't
+# change what runs here. All of them run on Node 24.
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: RustSec audit (known vulnerabilities, unmaintained or yanked crates)
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit --deny warnings
+
+  version:
+    # other labels being added must not start a build
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.action == 'ready_for_review' ||
+      (github.event.action == 'labeled' && github.event.label.name == 'run-ci')
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: v
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          p=$(sed -n 's/^pkgver=//p' packaging/arch/PKGBUILD)
+          [ "$v" = "$p" ] || { echo "Cargo.toml $v != PKGBUILD $p"; exit 1; }
+          if [[ "$GITHUB_REF" == refs/tags/v* && "${GITHUB_REF#refs/tags/v}" != "$v" ]]; then
+            echo "tag ${GITHUB_REF#refs/tags/} != Cargo.toml version $v"; exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      FFMPEG_URL: https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install stable --profile minimal; rustup default stable
+
+      - name: Fetch ffmpeg (shipped inside the MSI and the portable exe)
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest $env:FFMPEG_URL -OutFile ff.zip
+          Expand-Archive ff.zip -DestinationPath ffraw
+          $bin = Get-ChildItem ffraw -Recurse -Directory -Filter bin | Select-Object -First 1
+          New-Item -ItemType Directory ffbundle | Out-Null
+          Copy-Item "$($bin.FullName)\ffmpeg.exe", "$($bin.FullName)\ffplay.exe", "$($bin.FullName)\*.dll" ffbundle\
+          Copy-Item (Get-ChildItem ffraw -Recurse -Filter LICENSE.txt | Select-Object -First 1).FullName ffbundle\FFMPEG-LICENSE.txt
+          $protocols = (& ffbundle\ffmpeg.exe -hide_banner -protocols 2>&1) -join "`n"
+          $devices = (& ffbundle\ffmpeg.exe -hide_banner -devices 2>&1) -join "`n"
+          if ($protocols -notmatch '(?m)^\s*srt\s*$') { throw "ffmpeg build lacks SRT" }
+          if ($devices -notmatch 'gdigrab') { throw "ffmpeg build lacks gdigrab" }
+          Compress-Archive ffbundle\* ffbundle.zip
+          Get-ChildItem ffbundle, ffbundle.zip | Format-Table Name, Length
+
+      - name: Build (exe for the MSI, ffmpeg installed next to it)
+        run: |
+          cargo build --release --locked
+          New-Item -ItemType Directory staging, dist | Out-Null
+          Copy-Item target/release/archcast.exe staging/archcast.exe
+
+      - name: Build portable exe (ffmpeg embedded)
+        run: |
+          $env:ARCHCAST_FFMPEG_ZIP = (Resolve-Path ffbundle.zip).Path
+          cargo build --release --locked --features bundle-ffmpeg
+          Copy-Item target/release/archcast.exe dist/archcast-$env:VERSION-portable.exe
+
+      - name: Build MSI
+        run: |
+          # WiX 7 binaries are under the Open Source Maintenance Fee EULA (fee only for users with
+          # revenue >= US$10k/yr; https://wixtoolset.org/osmf/). Accepted by the repo owner.
+          # The acceptance is recorded on this throwaway CI runner only.
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ErrorActionPreference = 'Stop'
+          dotnet tool install --global wix --version 7.0.1
+          wix eula accept wix7
+          wix extension add -g WixToolset.Firewall.wixext/7.0.1
+          wix --version
+          wix build packaging/windows/archcast.wxs -arch x64 -ext WixToolset.Firewall.wixext `
+            -d Version=$env:VERSION -d ExePath=staging/archcast.exe -d FfmpegDir=$((Resolve-Path ffbundle).Path) `
+            -o dist/archcast-$env:VERSION-x64.msi
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Remove-Item dist/*.wixpdb -ErrorAction SilentlyContinue
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Check exes run as normal user and have no console
+        run: |
+          foreach ($exe in "staging/archcast.exe", "dist/archcast-$env:VERSION-portable.exe") {
+            $bytes = [IO.File]::ReadAllBytes((Resolve-Path $exe))
+            if ([Text.Encoding]::ASCII.GetString($bytes) -notmatch "level='asInvoker'") { throw "$exe has no asInvoker manifest" }
+            $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+            $subsystem = [BitConverter]::ToUInt16($bytes, $pe + 24 + 68)
+            if ($subsystem -ne 2) { throw "$exe is not a GUI-subsystem exe (subsystem $subsystem)" }
+            "$exe : asInvoker, GUI subsystem"
+          }
+
+      - name: End-to-end test with the portable exe (bundled ffmpeg, loopback P2P link)
+        run: |
+          $exe = (Resolve-Path "dist/archcast-$env:VERSION-portable.exe").Path
+          $env:ARCHCAST_KEY = "ci-smoke-test-key"
+          $d = Start-Process $exe -ArgumentList "doctor" -Wait -NoNewWindow -PassThru -RedirectStandardError doctor.log
+          Get-Content doctor.log
+          if ($d.ExitCode -ne 0) { throw "doctor failed" }
+          $share = Start-Process $exe -ArgumentList "share --bind 127.0.0.1 --peer 127.0.0.2 --test-source --seconds 6" `
+            -NoNewWindow -PassThru -RedirectStandardError share.log -RedirectStandardOutput share.out
+          Start-Sleep 1
+          $rec = Start-Process $exe -ArgumentList "record --bind 127.0.0.2 --peer 127.0.0.1 --out e2e.mkv" `
+            -NoNewWindow -PassThru -RedirectStandardError rec.log -RedirectStandardOutput rec.out
+          if (-not $rec.WaitForExit(120000)) { $rec.Kill() }
+          if (-not $share.WaitForExit(30000)) { $share.Kill() }
+          "--- share"; Get-Content share.log | Where-Object { $_ -notmatch '^frame=' }
+          "--- record"; Get-Content rec.log | Where-Object { $_ -notmatch '^size=' }
+          $len = (Get-Item e2e.mkv -ErrorAction Stop).Length
+          "recorded $len bytes"
+          if ($len -lt 100000) { throw "recording too small" }
+          if (-not (Select-String -Path rec.log -Pattern "direct path OPEN" -Quiet)) { throw "link never opened" }
+
+      - name: Install the MSI silently, check it, uninstall
+        run: |
+          $msi = (Resolve-Path dist/*.msi).Path
+          $p = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /l*v msi.log" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content msi.log -Tail 60; exit 1 }
+          $dir = "$env:ProgramFiles\archcast"
+          Get-ChildItem $dir | Format-Table Name, Length
+          foreach ($f in "archcast.exe", "ffmpeg.exe", "ffplay.exe") { if (-not (Test-Path "$dir\$f")) { throw "missing $f" } }
+          if (-not (Test-Path "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\archcast.lnk")) { throw "no start menu shortcut" }
+          $fw = Get-NetFirewallApplicationFilter -Program "$dir\archcast.exe" -ErrorAction SilentlyContinue
+          if (-not $fw) { throw "no firewall exception" }
+          $d = Start-Process "$dir\archcast.exe" -ArgumentList "doctor" -Wait -NoNewWindow -PassThru -RedirectStandardError idoctor.log
+          Get-Content idoctor.log
+          if ($d.ExitCode -ne 0) { throw "installed doctor failed" }
+          $u = Start-Process msiexec.exe -ArgumentList "/x `"$msi`" /qn" -Wait -PassThru
+          if ($u.ExitCode -ne 0 -or (Test-Path "$dir\archcast.exe")) { throw "uninstall failed" }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archcast-windows
+          path: dist/
+
+  arch:
+    needs: version
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - run: pacman -Syu --noconfirm --needed git rust
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: makepkg
+        run: |
+          useradd -m builder
+          chown -R builder: "$GITHUB_WORKSPACE"
+          su builder -c "cd '$GITHUB_WORKSPACE/packaging/arch' && makepkg --nodeps --noconfirm"
+      - name: Install with pacman and smoke test
+        run: |
+          pacman -U --noconfirm packaging/arch/archcast-*.pkg.tar.zst
+          archcast --help
+          ARCHCAST_KEY=ci-smoke-test-key archcast view --peer 127.0.0.1 --dry-run
+          pacman -Ql archcast
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archcast-arch
+          path: packaging/arch/archcast-*.pkg.tar.zst
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [audit, version, windows, arch]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -la dist
+          cat > notes.md <<'NOTES'
+          Closed alpha build.
+
+          **Windows:** `archcast-*-x64.msi` (installer: asks for admin once, adds Start menu + desktop shortcuts and a firewall exception) or `archcast-*-portable.exe` (no install, no admin, just run it). Everything is included (ffmpeg too); archcast itself always runs without admin rights.
+
+          **Arch Linux:** `sudo pacman -U archcast-*-x86_64.pkg.tar.zst` (pulls in ffmpeg and wf-recorder).
+
+          Run `archcast` with no arguments for the GUI, or `archcast --help` for the command line.
+          NOTES
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
+            --title "archcast $TAG (closed alpha)" --prerelease --notes-file notes.md

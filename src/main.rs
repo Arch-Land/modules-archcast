@@ -1,3 +1,6 @@
+// Windows: a GUI program, so double-clicking never opens a console window. From a terminal the
+// CLI attaches to that terminal's console (see attach_parent_console).
+#![cfg_attr(windows, windows_subsystem = "windows")]
 //! archcast: closed-alpha prototype. NOT for distribution.
 //!
 //! Direct peer-to-peer screen sharing between two machines, no servers, no relays.
@@ -101,8 +104,6 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().cloned() else {
         // No arguments (double-click, start menu, desktop entry): open the GUI.
-        #[cfg(windows)]
-        hide_own_console();
         return match gui::run() {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -111,6 +112,8 @@ fn main() -> ExitCode {
             }
         };
     };
+    #[cfg(windows)]
+    attach_parent_console();
     if matches!(cmd.as_str(), "-h" | "--help" | "help") {
         print!("{USAGE}");
         return ExitCode::SUCCESS;
@@ -503,7 +506,7 @@ fn share_wayland(o: &Opts, out: Vec<String>) -> io::Result<bool> {
         return Ok(true);
     }
     eprintln!("[share] Hyprland will ask ONCE: pick 'Allow until the app exits'.");
-    let mut wf = Command::new(tool("wf-recorder"))
+    let mut wf = hidden_cmd(tool("wf-recorder"))
         .args(&rec)
         .stdin(Stdio::null()) // never block on wf-recorder's interactive output picker
         .stdout(Stdio::piped())
@@ -511,7 +514,7 @@ fn share_wayland(o: &Opts, out: Vec<String>) -> io::Result<bool> {
         .spawn()?;
     let pipe = wf.stdout.take().expect("wf-recorder stdout");
     track(wf.id());
-    let st = wait_tracked(Command::new(tool("ffmpeg")).args(&ff).stdin(Stdio::from(pipe)))?;
+    let st = wait_tracked(hidden_cmd(tool("ffmpeg")).args(&ff).stdin(Stdio::from(pipe)))?;
     stop(&mut wf);
     CHILDREN.lock().unwrap().retain(|p| *p != wf.id());
     eprintln!("[share] ended: {st}");
@@ -522,7 +525,7 @@ fn stop(c: &mut Child) {
     #[cfg(unix)]
     {
         // SIGINT lets wf-recorder release the screencopy session cleanly.
-        let _ = Command::new("kill").args(["-INT", &c.id().to_string()]).status();
+        let _ = hidden_cmd("kill").args(["-INT", &c.id().to_string()]).status();
         for _ in 0..20 {
             if matches!(c.try_wait(), Ok(Some(_))) {
                 return;
@@ -579,7 +582,7 @@ fn run(prog: &str, args: Vec<String>, dry: bool) -> io::Result<bool> {
         println!("{}", show(prog, &args));
         return Ok(true);
     }
-    let st = wait_tracked(Command::new(tool(prog)).args(&args).stdin(Stdio::null()))?;
+    let st = wait_tracked(hidden_cmd(tool(prog)).args(&args).stdin(Stdio::null()))?;
     eprintln!("[{prog}] exited: {st}");
     Ok(st.success())
 }
@@ -592,7 +595,7 @@ fn run_retry(prog: &str, args: Vec<String>, dry: bool) -> io::Result<bool> {
     }
     loop {
         let t = Instant::now();
-        let st = wait_tracked(Command::new(tool(prog)).args(&args).stdin(Stdio::null()))?;
+        let st = wait_tracked(hidden_cmd(tool(prog)).args(&args).stdin(Stdio::null()))?;
         if st.success() || t.elapsed() > Duration::from_secs(30) {
             eprintln!("[{prog}] exited: {st}");
             return Ok(st.success());
@@ -606,7 +609,7 @@ fn run_retry(prog: &str, args: Vec<String>, dry: bool) -> io::Result<bool> {
 fn doctor() -> bool {
     let mut ok = true;
     let out = |prog: &str, args: &[&str]| -> Option<String> {
-        let o = Command::new(tool(prog)).args(args).stdin(Stdio::null()).output().ok()?;
+        let o = hidden_cmd(tool(prog)).args(args).stdin(Stdio::null()).output().ok()?;
         Some(String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr))
     };
     let hint = if cfg!(windows) {
@@ -657,6 +660,18 @@ pub fn tool(name: &str) -> PathBuf {
             return p;
         }
     }
+    #[cfg(feature = "bundle-ffmpeg")]
+    if name.starts_with("ff") {
+        match bundle::ensure() {
+            Ok(dir) => {
+                let p = dir.join(&file);
+                if p.is_file() {
+                    return p;
+                }
+            }
+            Err(e) => eprintln!("[archcast] could not unpack the bundled ffmpeg: {e}"),
+        }
+    }
     #[cfg(windows)]
     if let Ok(l) = env::var("LOCALAPPDATA") {
         let p = PathBuf::from(l).join("Microsoft").join("WinGet").join("Links").join(&file);
@@ -665,6 +680,70 @@ pub fn tool(name: &str) -> PathBuf {
         }
     }
     PathBuf::from(name)
+}
+
+/// True when ffmpeg ships with this build (embedded in the exe, or installed next to it by the
+/// MSI), so the user never has to install it.
+pub fn ffmpeg_shipped() -> bool {
+    let file = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    cfg!(feature = "bundle-ffmpeg")
+        || env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(file).is_file())).unwrap_or(false)
+}
+
+/// Portable Windows build: ffmpeg/ffplay (+ DLLs) are embedded as a zip and unpacked once to
+/// %LOCALAPPDATA%\archcast\ffmpeg-<version>-<size> on first use.
+#[cfg(feature = "bundle-ffmpeg")]
+mod bundle {
+    use std::fs;
+    use std::io;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    static ZIP: &[u8] = include_bytes!(env!("ARCHCAST_FFMPEG_ZIP"));
+
+    pub fn ensure() -> io::Result<PathBuf> {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("archcast");
+        let dir = base.join(format!("ffmpeg-{}-{}", env!("CARGO_PKG_VERSION"), ZIP.len()));
+        if dir.join(".complete").is_file() {
+            return Ok(dir);
+        }
+        eprintln!("[archcast] unpacking bundled ffmpeg (first run only, a few seconds)...");
+        let tmp = base.join(format!("unpack-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp)?;
+        let zip = tmp.join("bundle.zip");
+        fs::write(&zip, ZIP)?;
+        // Windows 10+ ships bsdtar (reads zip). Full path: a GNU tar on PATH can't.
+        let sys_tar = std::env::var_os("SystemRoot")
+            .map(|r| PathBuf::from(r).join("System32").join("tar.exe"))
+            .unwrap_or_else(|| PathBuf::from("tar"));
+        let quiet = |c: &mut Command| c.current_dir(&tmp).stdin(Stdio::null()).stdout(Stdio::null()).status();
+        let ok = quiet(crate::hidden_cmd(&sys_tar).args(["-xf", "bundle.zip"]))
+            .map(|s| s.success())
+            .unwrap_or(false)
+            || quiet(crate::hidden_cmd("powershell").args([
+                "-NoProfile", "-Command", "Expand-Archive -Force -LiteralPath bundle.zip -DestinationPath .",
+            ]))
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let _ = fs::remove_file(&zip);
+        if !ok {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(io::Error::other("could not extract (tar.exe and Expand-Archive both failed)"));
+        }
+        fs::write(tmp.join(".complete"), b"")?;
+        if fs::rename(&tmp, &dir).is_err() {
+            // another archcast process finished first: use its copy
+            let _ = fs::remove_dir_all(&tmp);
+            if !dir.join(".complete").is_file() {
+                return Err(io::Error::other("unpacked ffmpeg folder is incomplete"));
+            }
+        }
+        Ok(dir)
+    }
 }
 
 static CHILDREN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -691,9 +770,9 @@ fn stop_when_stdin_closes() {
         let pids = CHILDREN.lock().unwrap().clone();
         for pid in &pids {
             #[cfg(unix)]
-            let _ = Command::new("kill").args(["-INT", &pid.to_string()]).status();
+            let _ = hidden_cmd("kill").args(["-INT", &pid.to_string()]).status();
             #[cfg(windows)]
-            let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"])
+            let _ = hidden_cmd("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"])
                 .stdout(Stdio::null()).stderr(Stdio::null()).status();
         }
         // let ffmpeg finalize a recording, then make sure nothing is left behind
@@ -703,26 +782,43 @@ fn stop_when_stdin_closes() {
         }
         #[cfg(unix)]
         for pid in CHILDREN.lock().unwrap().iter() {
-            let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+            let _ = hidden_cmd("kill").args(["-KILL", &pid.to_string()]).status();
         }
         std::process::exit(0);
     });
 }
 
-/// Double-clicked exe: Windows gave us a fresh console window just for us. Hide it (the GUI is
-/// the window). Started from a terminal: keep it, so logs stay visible there.
+/// Every helper process (ffmpeg, ffplay, taskkill, tar, ...) starts without a console window.
+/// Their output still goes wherever ours goes (terminal, or the GUI's pipes). ffplay's video
+/// window is a normal window and still shows.
+pub fn hidden_cmd(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut c = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    c
+}
+
+/// CLI started from a terminal: we are a GUI-subsystem exe, so attach to the terminal's console
+/// to print there. Skipped when our output is already redirected (GUI child, pipes, files).
 #[cfg(windows)]
-fn hide_own_console() {
+fn attach_parent_console() {
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
-        fn FreeConsole() -> i32;
+        fn GetStdHandle(which: u32) -> isize;
+        fn AttachConsole(pid: u32) -> i32;
     }
-    let mut buf = [0u32; 4];
-    // SAFETY: plain Win32 calls with a valid buffer and its length.
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    // SAFETY: plain Win32 calls without pointers.
     unsafe {
-        if GetConsoleProcessList(buf.as_mut_ptr(), buf.len() as u32) == 1 {
-            FreeConsole();
+        let h = GetStdHandle(STD_ERROR_HANDLE);
+        if h == 0 || h == -1 {
+            AttachConsole(ATTACH_PARENT_PROCESS);
         }
     }
 }

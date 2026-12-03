@@ -200,18 +200,12 @@ impl Job {
     fn start(args: Vec<String>, key: &str, log: Arc<Mutex<VecDeque<String>>>, tag: &'static str,
              ctx: egui::Context) -> io::Result<Self> {
         let exe = env::current_exe()?;
-        let mut cmd = Command::new(exe);
+        let mut cmd = crate::hidden_cmd(exe);
         cmd.args(&args)
             .env("ARCHCAST_KEY", key)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
         let mut child = cmd.spawn()?;
         let shared = Arc::new(Mutex::new(Shared {
             progress: String::new(),
@@ -314,6 +308,11 @@ struct App {
 
 impl App {
     fn load() -> Self {
+        // Portable build: unpack the embedded ffmpeg in the background right away, so the first
+        // Start click doesn't wait for it.
+        if cfg!(feature = "bundle-ffmpeg") {
+            thread::spawn(|| crate::tool("ffmpeg"));
+        }
         let s = Settings::load();
         Self {
             saved: s.clone(),
@@ -585,7 +584,10 @@ impl eframe::App for App {
                         let ctx = ui.ctx().clone();
                         self.doctor = Job::start(vec!["doctor".into()], "", self.log.clone(), "check", ctx).ok();
                     }
-                    if cfg!(windows) && ui.button("Install ffmpeg (winget)")
+                    if cfg!(windows) && crate::ffmpeg_shipped() {
+                        ui.weak("ffmpeg included");
+                    }
+                    if cfg!(windows) && !crate::ffmpeg_shipped() && ui.button("Install ffmpeg (winget)")
                         .on_hover_text("Runs: winget install -e --id Gyan.FFmpeg").clicked()
                     {
                         let r = Command::new("cmd")

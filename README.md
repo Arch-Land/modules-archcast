@@ -19,14 +19,18 @@ One program for both OSes: a small GUI (egui) or the command line. Video is hand
 
 Get the files from the latest **GitHub Release** of this repo.
 
-**Windows**
+**Windows** (everything included, ffmpeg too; nothing else to install)
 
-- `archcast-X.Y.Z-x64.msi`: installer, adds Start menu + desktop shortcuts. Or
-- `archcast-X.Y.Z-portable.exe`: no install, just run it from anywhere.
-- ffmpeg is required: click **Install ffmpeg (winget)** in the app (or run
-  `winget install Gyan.FFmpeg`), then **Check tools**. Putting `ffmpeg.exe` + `ffplay.exe` next
-  to the portable exe also works.
-- Windows Firewall asks about `archcast.exe` the first time: **allow** it.
+- `archcast-X.Y.Z-x64.msi`: installer. Asks for admin **once, to install only**: it puts the
+  files in Program Files and adds a Windows Firewall exception, so Windows never shows a
+  firewall prompt later. Adds Start menu + desktop shortcuts; uninstall from Settings > Apps.
+- `archcast-X.Y.Z-portable.exe`: no install and no admin at all; just run it. The first start
+  unpacks the bundled ffmpeg to `%LOCALAPPDATA%\archcast` (a few seconds, once). Windows may
+  show its firewall prompt the first time; allowing it is optional (archcast works without the
+  rule on most networks because it always sends first).
+- archcast itself **always runs as a normal user** (the exe declares `asInvoker`, it never asks
+  for elevation) and is a regular Windows GUI app: no console windows pop up, ffmpeg runs
+  hidden in the background; you only see archcast's window and the video window.
 
 **Arch Linux**
 
@@ -42,11 +46,7 @@ Or build + install from your clone (pacman tracks it, `sudo pacman -R archcast` 
 cd packaging/arch && makepkg -si
 ```
 
-To share from Hyprland/Sway you also need:
-
-```bash
-sudo pacman -S --needed wf-recorder
-```
+Both pull in everything needed (ffmpeg, wf-recorder for sharing on Hyprland/Sway).
 
 Or just run from the clone without installing: `cargo run --release` (GUI) or
 `cargo run --release -- view --peer IP` (CLI).
@@ -118,8 +118,10 @@ Useful options:
 ## Making a release
 
 Bump `version` in `Cargo.toml` and `pkgver` in `packaging/arch/PKGBUILD` (CI checks they match),
-then push a tag `vX.Y.Z`. The `build` workflow builds the MSI, the portable exe and the pacman
-package, installs each one as a smoke test, and publishes them as a GitHub (pre)release.
+then push a tag `vX.Y.Z`. The `build` workflow downloads ffmpeg for Windows (checks it has SRT
+and gdigrab), builds the MSI and the portable exe (ffmpeg embedded) and the pacman package,
+runs a real share-to-record test over loopback on Windows, installs/uninstalls the MSI and the
+pacman package as smoke tests, and publishes everything as a GitHub (pre)release.
 Every push to `develop` builds the same files as workflow artifacts.
 
 ## How it works
@@ -156,8 +158,10 @@ sandbox with no network except loopback.
 ## Known limits (alpha)
 
 - Video only, no audio, no remote control.
-- On Windows the exe is a console program: double-clicking it briefly flashes a console window
-  before the GUI opens.
+- From a Windows terminal, `archcast.exe ...` prints into that terminal but the prompt comes
+  back immediately (it is a GUI-subsystem exe); use `start /wait archcast.exe ...` to wait.
+- The Windows builds ship ffmpeg (GPL, from BtbN/FFmpeg-Builds); its license is installed as
+  `FFMPEG-LICENSE.txt`.
 - Windows capture is `gdigrab` (CPU); fine for 1080p30 on most PCs.
 - The secret is visible in the process list on each PC (it's in the ffmpeg command line).
 - Bandwidth: ~4 Mbit/s upload by default for the sharer.

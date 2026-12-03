@@ -1,4 +1,4 @@
-//! archcast-proto: closed-alpha prototype. NOT for distribution.
+//! archcast: closed-alpha prototype. NOT for distribution.
 //!
 //! Direct peer-to-peer screen sharing between two machines, no servers, no relays.
 //!
@@ -24,7 +24,7 @@
 //! Watch: `ffplay` window. Record: ffmpeg stream copy to a file.
 //!
 //! Two-way = run `share` and `view` at the same time on two different ports.
-//! Zero crates: std + external ffmpeg/ffplay (+ wf-recorder on Linux).
+//! No arguments = GUI (src/gui.rs). External tools: ffmpeg/ffplay (+ wf-recorder on Linux).
 
 use std::env;
 use std::io;
@@ -32,18 +32,22 @@ use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use std::process::{Child, Command, ExitCode, Stdio};
+use std::path::PathBuf;
+use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
+
+mod gui;
 
 const DEFAULT_PORT: u16 = 7001;
 
 const USAGE: &str = "\
-archcast-proto (closed alpha) - direct P2P screen share over encrypted SRT
+archcast (closed alpha) - direct P2P screen share over encrypted SRT
 
 USAGE:
-  archcast-proto share  --peer HOST [options]   send your screen to HOST
-  archcast-proto view   --peer HOST [options]   watch HOST's screen
-  archcast-proto record --peer HOST [options] [--out FILE]   save HOST's stream
-  archcast-proto doctor                         check ffmpeg/ffplay/capture tools
+  archcast                                      (no arguments) open the GUI
+  archcast share  --peer HOST [options]   send your screen to HOST
+  archcast view   --peer HOST [options]   watch HOST's screen
+  archcast record --peer HOST [options] [--out FILE]   save HOST's stream
+  archcast doctor                         check ffmpeg/ffplay/capture tools
 
 CONNECTION:
   --peer HOST        the other person's public IP (or Tailscale/LAN IP). REQUIRED
@@ -89,13 +93,23 @@ struct Opts {
     seconds: Option<u64>,
     out: Option<String>,
     dry_run: bool,
+    /// Started by the GUI: stop everything when our stdin closes (the GUI's Stop button).
+    gui_child: bool,
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().cloned() else {
-        eprint!("{USAGE}");
-        return ExitCode::from(2);
+        // No arguments (double-click, start menu, desktop entry): open the GUI.
+        #[cfg(windows)]
+        hide_own_console();
+        return match gui::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("GUI failed to start: {e}\n\n{USAGE}");
+                ExitCode::FAILURE
+            }
+        };
     };
     if matches!(cmd.as_str(), "-h" | "--help" | "help") {
         print!("{USAGE}");
@@ -105,7 +119,12 @@ fn main() -> ExitCode {
         return if doctor() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
     }
     let opts = match parse(&args[1..]) {
-        Ok(o) => o,
+        Ok(o) => {
+            if o.gui_child {
+                stop_when_stdin_closes();
+            }
+            o
+        }
         Err(e) => {
             eprintln!("error: {e}\n\n{USAGE}");
             return ExitCode::from(2);
@@ -150,6 +169,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         seconds: None,
         out: None,
         dry_run: false,
+        gui_child: false,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -169,6 +189,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--seconds" => o.seconds = Some(num(&val(a)?, a)?),
             "--out" => o.out = Some(val(a)?),
             "--dry-run" => o.dry_run = true,
+            "--gui-child" => o.gui_child = true,
             x => return Err(format!("unknown option '{x}'")),
         }
     }
@@ -482,16 +503,17 @@ fn share_wayland(o: &Opts, out: Vec<String>) -> io::Result<bool> {
         return Ok(true);
     }
     eprintln!("[share] Hyprland will ask ONCE: pick 'Allow until the app exits'.");
-    let mut wf = Command::new("wf-recorder")
+    let mut wf = Command::new(tool("wf-recorder"))
         .args(&rec)
         .stdin(Stdio::null()) // never block on wf-recorder's interactive output picker
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()?;
     let pipe = wf.stdout.take().expect("wf-recorder stdout");
-    let mut ffc = Command::new("ffmpeg").args(&ff).stdin(Stdio::from(pipe)).spawn()?;
-    let st = ffc.wait()?;
+    track(wf.id());
+    let st = wait_tracked(Command::new(tool("ffmpeg")).args(&ff).stdin(Stdio::from(pipe)))?;
     stop(&mut wf);
+    CHILDREN.lock().unwrap().retain(|p| *p != wf.id());
     eprintln!("[share] ended: {st}");
     Ok(st.success())
 }
@@ -557,7 +579,7 @@ fn run(prog: &str, args: Vec<String>, dry: bool) -> io::Result<bool> {
         println!("{}", show(prog, &args));
         return Ok(true);
     }
-    let st = Command::new(prog).args(&args).status()?;
+    let st = wait_tracked(Command::new(tool(prog)).args(&args).stdin(Stdio::null()))?;
     eprintln!("[{prog}] exited: {st}");
     Ok(st.success())
 }
@@ -570,7 +592,7 @@ fn run_retry(prog: &str, args: Vec<String>, dry: bool) -> io::Result<bool> {
     }
     loop {
         let t = Instant::now();
-        let st = Command::new(prog).args(&args).status()?;
+        let st = wait_tracked(Command::new(tool(prog)).args(&args).stdin(Stdio::null()))?;
         if st.success() || t.elapsed() > Duration::from_secs(30) {
             eprintln!("[{prog}] exited: {st}");
             return Ok(st.success());
@@ -584,7 +606,7 @@ fn run_retry(prog: &str, args: Vec<String>, dry: bool) -> io::Result<bool> {
 fn doctor() -> bool {
     let mut ok = true;
     let out = |prog: &str, args: &[&str]| -> Option<String> {
-        let o = Command::new(prog).args(args).stdin(Stdio::null()).output().ok()?;
+        let o = Command::new(tool(prog)).args(args).stdin(Stdio::null()).output().ok()?;
         Some(String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr))
     };
     let hint = if cfg!(windows) {
@@ -618,4 +640,89 @@ fn doctor() -> bool {
               unix_now().as_secs());
     eprintln!("[doctor] {}", if ok { "all good" } else { "fix the items above" });
     ok
+}
+
+// ---------------------------------------------------------------------------------------------
+// External tools and child process control
+// ---------------------------------------------------------------------------------------------
+
+/// Finds an external tool: next to our own executable first (portable folder with ffmpeg.exe
+/// dropped in), then winget's link folder on Windows (a PATH change from `winget install` is not
+/// visible to already-running processes), then plain PATH lookup.
+pub fn tool(name: &str) -> PathBuf {
+    let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+    if let Some(dir) = env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)) {
+        let p = dir.join(&file);
+        if p.is_file() {
+            return p;
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(l) = env::var("LOCALAPPDATA") {
+        let p = PathBuf::from(l).join("Microsoft").join("WinGet").join("Links").join(&file);
+        if p.is_file() {
+            return p;
+        }
+    }
+    PathBuf::from(name)
+}
+
+static CHILDREN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+fn track(pid: u32) {
+    CHILDREN.lock().unwrap().push(pid);
+}
+
+fn wait_tracked(c: &mut Command) -> io::Result<ExitStatus> {
+    let mut child = c.spawn()?;
+    let pid = child.id();
+    track(pid);
+    let st = child.wait();
+    CHILDREN.lock().unwrap().retain(|p| *p != pid);
+    st
+}
+
+/// GUI mode: the GUI holds our stdin open; when it closes it (Stop button, GUI exit or crash),
+/// stop ffmpeg/ffplay/wf-recorder gracefully and exit.
+fn stop_when_stdin_closes() {
+    thread::spawn(|| {
+        let _ = io::copy(&mut io::stdin(), &mut io::sink());
+        eprintln!("[archcast] stop requested");
+        let pids = CHILDREN.lock().unwrap().clone();
+        for pid in &pids {
+            #[cfg(unix)]
+            let _ = Command::new("kill").args(["-INT", &pid.to_string()]).status();
+            #[cfg(windows)]
+            let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
+        // let ffmpeg finalize a recording, then make sure nothing is left behind
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !CHILDREN.lock().unwrap().is_empty() {
+            thread::sleep(Duration::from_millis(100));
+        }
+        #[cfg(unix)]
+        for pid in CHILDREN.lock().unwrap().iter() {
+            let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+        }
+        std::process::exit(0);
+    });
+}
+
+/// Double-clicked exe: Windows gave us a fresh console window just for us. Hide it (the GUI is
+/// the window). Started from a terminal: keep it, so logs stay visible there.
+#[cfg(windows)]
+fn hide_own_console() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn FreeConsole() -> i32;
+    }
+    let mut buf = [0u32; 4];
+    // SAFETY: plain Win32 calls with a valid buffer and its length.
+    unsafe {
+        if GetConsoleProcessList(buf.as_mut_ptr(), buf.len() as u32) == 1 {
+            FreeConsole();
+        }
+    }
 }

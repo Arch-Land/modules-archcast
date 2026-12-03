@@ -1,0 +1,122 @@
+name: build
+# Push to develop / PR / manual run: build everything, upload as workflow artifacts.
+# Push a tag vX.Y.Z (matching Cargo.toml): additionally publish a GitHub Release with
+#   - archcast-X.Y.Z-x64.msi             (Windows installer)
+#   - archcast-X.Y.Z-portable.exe         (Windows, no install)
+#   - archcast-X.Y.Z-1-x86_64.pkg.tar.zst (Arch: sudo pacman -U <file>)
+on:
+  push:
+    branches: [develop]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          p=$(sed -n 's/^pkgver=//p' packaging/arch/PKGBUILD)
+          [ "$v" = "$p" ] || { echo "Cargo.toml $v != PKGBUILD $p"; exit 1; }
+          if [[ "$GITHUB_REF" == refs/tags/v* && "${GITHUB_REF#refs/tags/v}" != "$v" ]]; then
+            echo "tag ${GITHUB_REF#refs/tags/} != Cargo.toml version $v"; exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build --release --locked
+      - name: Build MSI + portable exe
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          New-Item -ItemType Directory dist | Out-Null
+          wix build packaging/windows/archcast.wxs -arch x64 `
+            -d Version=$env:VERSION -d ExePath=target/release/archcast.exe `
+            -o dist/archcast-$env:VERSION-x64.msi
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Copy-Item target/release/archcast.exe dist/archcast-$env:VERSION-portable.exe
+          Remove-Item dist/*.wixpdb -ErrorAction SilentlyContinue
+          Get-ChildItem dist
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          ./target/release/archcast.exe --help
+          $env:ARCHCAST_KEY = "ci-smoke-test-key"
+          ./target/release/archcast.exe share --peer 127.0.0.1 --region 640x480+0+0 --dry-run
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Install the MSI silently and check the files
+        shell: pwsh
+        run: |
+          $msi = (Resolve-Path dist/*.msi).Path
+          $p = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /l*v msi.log" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content msi.log -Tail 50; exit 1 }
+          & "$env:ProgramFiles\archcast\archcast.exe" --help
+          if (-not (Test-Path "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\archcast.lnk")) { echo "no start menu shortcut"; exit 1 }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archcast-windows
+          path: dist/
+
+  arch:
+    needs: version
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - run: pacman -Syu --noconfirm --needed git rust
+      - uses: actions/checkout@v4
+      - name: makepkg
+        run: |
+          useradd -m builder
+          chown -R builder: "$GITHUB_WORKSPACE"
+          su builder -c "cd '$GITHUB_WORKSPACE/packaging/arch' && makepkg --nodeps --noconfirm"
+      - name: Install with pacman and smoke test
+        run: |
+          pacman -U --noconfirm packaging/arch/archcast-*.pkg.tar.zst
+          archcast --help
+          ARCHCAST_KEY=ci-smoke-test-key archcast view --peer 127.0.0.1 --dry-run
+          pacman -Ql archcast
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archcast-arch
+          path: packaging/arch/archcast-*.pkg.tar.zst
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [version, windows, arch]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -la dist
+          cat > notes.md <<'NOTES'
+          Closed alpha build.
+
+          **Windows:** `archcast-*-x64.msi` (installer: Start menu + desktop shortcut) or `archcast-*-portable.exe` (no install, just run it). Needs ffmpeg: click *Install ffmpeg (winget)* in the app, then *Check tools*.
+
+          **Arch Linux:** `sudo pacman -U archcast-*-x86_64.pkg.tar.zst` (pulls in ffmpeg). To share from Hyprland also `sudo pacman -S wf-recorder`.
+
+          Run `archcast` with no arguments for the GUI, or `archcast --help` for the command line.
+          NOTES
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" \
+            --title "archcast $TAG (closed alpha)" --prerelease --notes-file notes.md

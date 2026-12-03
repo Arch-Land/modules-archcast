@@ -12,75 +12,89 @@ Quick-and-dirty screen sharing between two people. Not for distribution.
   passphrase means the connection is refused. Packets from any IP other than `--peer`
   are dropped
 
-Zero crates: just Rust std plus external `ffmpeg`/`ffplay` (and `wf-recorder` to share from Linux).
+One program for both OSes: a small GUI (egui) or the command line. Video is handled by external
+`ffmpeg`/`ffplay` (and `wf-recorder` to share from Linux); the only Rust dependency is the GUI.
 
-## One-time setup
+## Install
 
-**Agree on a secret** (10–64 characters) and send it to each other privately, e.g.
-`openssl rand -base64 24`. Then each person looks up their public IP (https://ifconfig.me)
-and sends it to the other.
+Get the files from the latest **GitHub Release** of this repo.
 
-**Arch (watcher / optional sharer):**
+**Windows**
+
+- `archcast-X.Y.Z-x64.msi`: installer, adds Start menu + desktop shortcuts. Or
+- `archcast-X.Y.Z-portable.exe`: no install, just run it from anywhere.
+- ffmpeg is required: click **Install ffmpeg (winget)** in the app (or run
+  `winget install Gyan.FFmpeg`), then **Check tools**. Putting `ffmpeg.exe` + `ffplay.exe` next
+  to the portable exe also works.
+- Windows Firewall asks about `archcast.exe` the first time: **allow** it.
+
+**Arch Linux**
+
+Prebuilt package from the release:
 
 ```bash
-sudo pacman -S --needed ffmpeg wf-recorder rust
+sudo pacman -U archcast-X.Y.Z-1-x86_64.pkg.tar.zst
 ```
+
+Or build + install from your clone (pacman tracks it, `sudo pacman -R archcast` removes it):
 
 ```bash
-cargo build --release
+cd packaging/arch && makepkg -si
 ```
+
+To share from Hyprland/Sway you also need:
 
 ```bash
-./target/release/archcast-proto doctor
+sudo pacman -S --needed wf-recorder
 ```
 
-**Windows (sharer / optional watcher):**
+Or just run from the clone without installing: `cargo run --release` (GUI) or
+`cargo run --release -- view --peer IP` (CLI).
 
-1. Install ffmpeg (the *full* build, it includes SRT and ffplay):
-   `winget install Gyan.FFmpeg`, then open a **new** terminal.
-2. Get `archcast-proto.exe`: download the `archcast-windows` zip from the latest
-   `windows-build` run on GitHub Actions (it contains the exe and `share.bat`/`view.bat`),
-   or cross-compile it on Arch (see below).
-3. Edit `share.bat` (and `view.bat` if you want two-way): set `PEER` to the Arch user's public
-   IP and `ARCHCAST_KEY` to the secret. Double-click.
-4. Windows Firewall will ask about `archcast-proto.exe`: **allow** it (private + public networks
-   if it's a laptop on public Wi-Fi).
+## Use the GUI
 
-Both PCs' clocks must be synced (Windows and Arch do this by default with NTP; on Arch check
-`timedatectl` shows `System clock synchronized: yes`). `doctor` prints the clock so you can compare.
+Start `archcast` (Start menu / app launcher, or `archcast` in a terminal with no arguments).
 
-## Use
+1. **Friend's IP**: their public IP (https://ifconfig.me) or Tailscale IP.
+2. **Shared key**: click *Generate* on one PC, send it privately, paste it on the other.
+3. **Role**: one of you picks **A**, the other **B** (this pairs the ports for two-way).
+4. **Start sharing** and/or **Start watching**. The status turns green
+   (*connected (direct P2P, encrypted)*) within ~5–30 s; the video opens in its own window.
 
-Start both sides within a minute or so of each other; order doesn't matter. Connecting usually
-takes 5–30 s. The logs show `[link] direct path OPEN` when the P2P path is up.
+Settings (including the key) are saved in `%APPDATA%\archcast\settings.txt` /
+`~/.config/archcast/settings.txt`. Both PCs' clocks must agree within ~2 s; the GUI shows yours.
+
+## Use the command line
+
+Same program with arguments (`archcast --help`). Role A = shares on 7001 and watches on 7101,
+role B the other way round.
 
 **Windows shares, Arch watches:**
 
 ```bat
-:: Windows (or just double-click share.bat)
 set ARCHCAST_KEY=the-shared-secret
-archcast-proto.exe share --peer ARCH.PUBLIC.IP --port 7001
+archcast.exe share --peer ARCH.PUBLIC.IP --port 7001
 ```
 
 ```bash
-ARCHCAST_KEY='the-shared-secret' ./target/release/archcast-proto view --peer WINDOWS.PUBLIC.IP --port 7001
+ARCHCAST_KEY='the-shared-secret' archcast view --peer WINDOWS.PUBLIC.IP --port 7001
 ```
 
 **Arch shares, Windows watches** (at the same time as above = two-way):
 
 ```bash
-ARCHCAST_KEY='the-shared-secret' ./target/release/archcast-proto share --peer WINDOWS.PUBLIC.IP --port 7101 --output DP-1
+ARCHCAST_KEY='the-shared-secret' archcast share --peer WINDOWS.PUBLIC.IP --port 7101 --output DP-1
 ```
 
 ```bat
-:: Windows (or double-click view.bat)
-archcast-proto.exe view --peer ARCH.PUBLIC.IP --port 7101
+archcast.exe view --peer ARCH.PUBLIC.IP --port 7101
 ```
 
 Hyprland asks once for screencopy: choose **Allow until the app exits**. `--output` is the
 monitor name from `hyprctl monitors` (needed with more than one monitor).
+`packaging/windows/share.bat` / `view.bat` are double-click wrappers for the CLI.
 
-Useful options (`archcast-proto --help` for all):
+Useful options:
 
 | option | meaning |
 |---|---|
@@ -88,7 +102,7 @@ Useful options (`archcast-proto --help` for all):
 | `--fps 30` / `--bitrate 4M` / `--max-width 1920` | quality vs. upload bandwidth |
 | `--latency 300` | ms of buffer for retransmits; raise on bad connections |
 | `--test-source` | send a test pattern instead of the screen (connectivity check) |
-| `record --out file.mkv` | save the stream instead of / in addition to watching |
+| `record --out file.mkv` | save the stream instead of watching |
 | `--dry-run` | print the ffmpeg/ffplay commands |
 
 ## If it doesn't connect
@@ -101,18 +115,12 @@ Useful options (`archcast-proto --help` for all):
    - both join the same Tailscale/ZeroTier network and use those IPs as `--peer`.
 5. Behind two routers (ISP modem + own router)? Try `ARCHCAST_PUNCH_TTL=4` on that side.
 
-## Cross-compile the Windows exe on Arch
+## Making a release
 
-```bash
-sudo pacman -S --needed mingw-w64-gcc && rustup target add x86_64-pc-windows-gnu
-```
-
-```bash
-cargo build --release --target x86_64-pc-windows-gnu
-```
-
-Result: `target/x86_64-pc-windows-gnu/release/archcast-proto.exe` (send it together with
-`windows/share.bat` and `windows/view.bat`).
+Bump `version` in `Cargo.toml` and `pkgver` in `packaging/arch/PKGBUILD` (CI checks they match),
+then push a tag `vX.Y.Z`. The `build` workflow builds the MSI, the portable exe and the pacman
+package, installs each one as a smoke test, and publishes them as a GitHub (pre)release.
+Every push to `develop` builds the same files as workflow artifacts.
 
 ## How it works
 
@@ -148,6 +156,8 @@ sandbox with no network except loopback.
 ## Known limits (alpha)
 
 - Video only, no audio, no remote control.
+- On Windows the exe is a console program: double-clicking it briefly flashes a console window
+  before the GUI opens.
 - Windows capture is `gdigrab` (CPU); fine for 1080p30 on most PCs.
 - The secret is visible in the process list on each PC (it's in the ffmpeg command line).
 - Bandwidth: ~4 Mbit/s upload by default for the sharer.

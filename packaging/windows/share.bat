@@ -7,6 +7,6 @@ rem Optional: only one monitor, e.g. set REGION=--region 1920x1080+0+0
 set REGION=
 
 cd /d "%~dp0"
-archcast-proto.exe doctor || (pause & exit /b 1)
-archcast-proto.exe share --peer %PEER% --port 7001 %REGION%
+archcast.exe doctor || (pause & exit /b 1)
+archcast.exe share --peer %PEER% --port 7001 %REGION%
 pause

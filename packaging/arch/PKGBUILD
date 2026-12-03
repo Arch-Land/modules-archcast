@@ -1,0 +1,39 @@
+# Maintainer: Arch-Land
+# Builds archcast from THIS git checkout (no download). From the repo root:
+#   cd packaging/arch && makepkg -si
+pkgname=archcast
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Direct P2P encrypted screen sharing between two people (closed alpha)"
+arch=('x86_64')
+url="https://github.com/Arch-Land/modules-archcast"
+license=('LicenseRef-UNLICENSED')
+# GUI libraries are loaded at runtime (Wayland first, X11 fallback).
+depends=('ffmpeg' 'gcc-libs' 'glibc' 'libglvnd' 'wayland' 'libxkbcommon' 'libxkbcommon-x11'
+         'libx11' 'libxcursor' 'libxi' 'libxrandr')
+optdepends=('wf-recorder: share your screen on Hyprland/Sway and other wlroots compositors')
+makedepends=('cargo')
+options=('!debug')
+
+_root() { realpath "$startdir/../.."; }
+
+prepare() {
+  cd "$(_root)"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$(_root)"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --frozen --release
+}
+
+package() {
+  local root; root="$(_root)"
+  install -Dm755 "$srcdir/target/release/archcast" "$pkgdir/usr/bin/archcast"
+  install -Dm644 "$root/packaging/arch/archcast.desktop" "$pkgdir/usr/share/applications/archcast.desktop"
+  install -Dm644 "$root/packaging/archcast.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/archcast.svg"
+  install -Dm644 "$root/README.md" "$pkgdir/usr/share/doc/archcast/README.md"
+}

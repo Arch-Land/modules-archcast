@@ -1,0 +1,28 @@
+<!-- WiX v5 installer. Built by CI:
+     wix build packaging/windows/archcast.wxs -arch x64 -d Version=X.Y.Z -d ExePath=path\to\archcast.exe -o archcast.msi -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="archcast" Manufacturer="Arch-Land" Version="$(Version)"
+           UpgradeCode="1fc1be71-c5f1-46a5-b47b-9788a8100792" Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of archcast is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="archcast">
+        <Component Id="MainExe">
+          <File Id="ArchcastExe" Source="$(ExePath)" KeyPath="yes">
+            <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="archcast"
+                      Description="Direct P2P screen sharing (closed alpha)" WorkingDirectory="INSTALLFOLDER" />
+            <Shortcut Id="DesktopShortcut" Directory="DesktopFolder" Name="archcast"
+                      Description="Direct P2P screen sharing (closed alpha)" WorkingDirectory="INSTALLFOLDER" />
+          </File>
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="DesktopFolder" />
+
+    <Feature Id="Main" Title="archcast">
+      <ComponentRef Id="MainExe" />
+    </Feature>
+  </Package>
+</Wix>

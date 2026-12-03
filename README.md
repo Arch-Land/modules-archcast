@@ -122,7 +122,8 @@ then push a tag `vX.Y.Z`. The `build` workflow downloads ffmpeg for Windows (che
 and gdigrab), builds the MSI and the portable exe (ffmpeg embedded) and the pacman package,
 runs a real share-to-record test over loopback on Windows, installs/uninstalls the MSI and the
 pacman package as smoke tests, and publishes everything as a GitHub (pre)release.
-Every pull request builds and tests the same files (once per commit) as workflow artifacts.
+Pull requests are built once, right before merging: add the `run-ci` label to the PR (or
+mark a draft PR ready for review). Commits alone don't start builds.
 
 ## How it works
 

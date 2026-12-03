@@ -117,11 +117,20 @@ Useful options:
 
 ## Making a release
 
-Bump `version` in `Cargo.toml` and `pkgver` in `packaging/arch/PKGBUILD` (CI checks they match),
-then push a tag `vX.Y.Z`. The `build` workflow downloads ffmpeg for Windows (checks it has SRT
-and gdigrab), builds the MSI and the portable exe (ffmpeg embedded) and the pacman package,
-runs a real share-to-record test over loopback on Windows, installs/uninstalls the MSI and the
-pacman package as smoke tests, and publishes everything as a GitHub (pre)release.
+From the GitHub website, no terminal needed: **Actions > build > Run workflow**, then pick:
+
+- `release-from-run` + the run ID of a green build (the number in its URL): publishes that
+  run's files as release `v<version>`, **without rebuilding**. Usual choice after a PR's
+  `run-ci` build passed.
+- `build-and-release`: builds and tests everything, then publishes.
+- `build`: builds and tests only.
+
+The release is a prerelease with the MSI, the portable exe, the Arch package and
+`SHA256SUMS.txt`. Pushing a tag `vX.Y.Z` also works; if you create a release by hand in the UI
+with a new `vX.Y.Z` tag, the workflow builds and attaches the files to it. The tag must match
+`version` in `Cargo.toml` (and `pkgver` in `packaging/arch/PKGBUILD`), so bump both first for a
+new version.
+
 Pull requests are built once, right before merging: add the `run-ci` label to the PR (or
 mark a draft PR ready for review). Commits alone don't start builds.
 

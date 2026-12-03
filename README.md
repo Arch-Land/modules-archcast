@@ -134,6 +134,17 @@ new version.
 Pull requests are built once, right before merging: add the `run-ci` label to the PR (or
 mark a draft PR ready for review). Commits alone don't start builds.
 
+## Build the Windows MSI + portable exe on Arch Linux
+
+```bash
+sudo pacman -S --needed rustup mingw-w64-gcc msitools curl unzip zip
+rustup target add x86_64-pc-windows-gnu
+./packaging/windows/build-windows-on-linux.sh   # -> dist-local/
+```
+
+Cross-compiled with MinGW, MSI made by msitools' `wixl`. It installs the same things as the
+CI MSI (same UpgradeCode, so each upgrades the other) except the Windows Firewall exception.
+
 ## How it works
 
 ```

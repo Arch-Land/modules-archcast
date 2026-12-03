@@ -1,10 +1,14 @@
 <!-- WiX v5 installer. Built by CI:
-     wix build packaging/windows/archcast.wxs -arch x64 -d Version=X.Y.Z -d ExePath=path\to\archcast.exe -o archcast.msi -->
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+     wix build packaging/windows/archcast.wxs -arch x64 -ext WixToolset.Firewall.wixext
+       -d Version=X.Y.Z -d ExePath=path\to\archcast.exe -d FfmpegDir=path\to\ffmpeg-bundle -o archcast.msi
+     FfmpegDir holds ffmpeg.exe, ffplay.exe, their DLLs and LICENSE.txt; they are installed next
+     to archcast.exe, where archcast looks first. Nothing to download or install separately. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall">
   <Package Name="archcast" Manufacturer="Arch-Land" Version="$(Version)"
            UpgradeCode="1fc1be71-c5f1-46a5-b47b-9788a8100792" Scope="perMachine">
     <MajorUpgrade DowngradeErrorMessage="A newer version of archcast is already installed." />
-    <MediaTemplate EmbedCab="yes" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="archcast">
@@ -15,14 +19,23 @@
             <Shortcut Id="DesktopShortcut" Directory="DesktopFolder" Name="archcast"
                       Description="Direct P2P screen sharing (closed alpha)" WorkingDirectory="INSTALLFOLDER" />
           </File>
+          <!-- archcast receives the peer's UDP packets: allow it so Windows never asks. -->
+          <fw:FirewallException Id="ArchcastFirewall" Name="archcast (P2P screen sharing)"
+                                Program="[#ArchcastExe]" Protocol="udp" Scope="any" Profile="all"
+                                IgnoreFailure="yes" />
         </Component>
       </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
     <StandardDirectory Id="DesktopFolder" />
 
+    <ComponentGroup Id="Ffmpeg" Directory="INSTALLFOLDER">
+      <Files Include="$(FfmpegDir)\*" />
+    </ComponentGroup>
+
     <Feature Id="Main" Title="archcast">
       <ComponentRef Id="MainExe" />
+      <ComponentGroupRef Id="Ffmpeg" />
     </Feature>
   </Package>
 </Wix>

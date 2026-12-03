@@ -9,9 +9,9 @@ arch=('x86_64')
 url="https://github.com/Arch-Land/modules-archcast"
 license=('LicenseRef-UNLICENSED')
 # GUI libraries are loaded at runtime (Wayland first, X11 fallback).
-depends=('ffmpeg' 'gcc-libs' 'glibc' 'libglvnd' 'wayland' 'libxkbcommon' 'libxkbcommon-x11'
+depends=('ffmpeg' 'wf-recorder' 'gcc-libs' 'glibc' 'libglvnd' 'wayland' 'libxkbcommon' 'libxkbcommon-x11'
          'libx11' 'libxcursor' 'libxi' 'libxrandr')
-optdepends=('wf-recorder: share your screen on Hyprland/Sway and other wlroots compositors')
+
 makedepends=('cargo')
 options=('!debug')
 

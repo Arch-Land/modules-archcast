@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Automated, sandboxed local test for archcast-proto.
 # 1. Opens Alacritty (outside the sandbox: it's your trusted terminal) echoing phrases.
-# 2. Runs share + record inside ONE bubblewrap sandbox:
+# 2. Runs share + record inside ONE bubblewrap sandbox, talking over the real P2P link code
+#    (127.0.0.1 <-> 127.0.0.2, encrypted SRT, hole-punch logic):
 #    - own network namespace: only loopback exists, no route to the outside
 #    - read-only system, no $HOME, only the Wayland socket and ./out are exposed
 #    - no new privileges, all namespaces unshared, dies with this script
@@ -45,10 +46,11 @@ bwrap \
   --bind "$WL_SOCK" "/run/wl/$WAYLAND_DISPLAY" \
   --bind "$OUT" /out \
   --setenv PATH /usr/bin --setenv XDG_RUNTIME_DIR /run/wl --setenv WAYLAND_DISPLAY "$WAYLAND_DISPLAY" \
+  --setenv ARCHCAST_KEY "sandbox-test-key-$RANDOM$RANDOM" \
   /usr/bin/bash -c "
-    /app/archcast-proto share $DUR $OUTPUT &
+    /app/archcast-proto share --bind 127.0.0.1 --peer 127.0.0.2 --seconds $DUR --output $OUTPUT &
     sleep 0.5
-    /app/archcast-proto record /out/viewer.mp4
+    /app/archcast-proto record --bind 127.0.0.2 --peer 127.0.0.1 --out /out/viewer.mp4
     wait
   "
 

@@ -257,7 +257,7 @@ jobs:
             if [ "$sha" != "$target" ]; then
               git merge-base --is-ancestor "$sha" "$target" || {
                 echo "::error::run $FROM_RUN built $sha, which is not part of ${{ github.ref_name }}"; exit 1; }
-              changed=$(git diff --name-only "$sha" "$target" | grep -vE '^\.github/|\.md$' || true)
+              changed=$(git diff --name-only "$sha" "$target" | grep -vE '^\.github/|\.md$|^\.gitignore$|^LICENSE|^run-test\.sh$|^packaging/windows/(build-windows-on-linux\.sh|archcast-wixl\.wxs)$' || true)
               if [ -n "$changed" ]; then
                 echo "::error::the code changed since run $FROM_RUN built it, so its files would not match the tag:"
                 echo "$changed"

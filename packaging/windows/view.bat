@@ -5,6 +5,6 @@ set PEER=FRIENDS.PUBLIC.IP.HERE
 set ARCHCAST_KEY=put-the-shared-secret-here
 
 cd /d "%~dp0"
-archcast-proto.exe doctor || (pause & exit /b 1)
-archcast-proto.exe view --peer %PEER% --port 7101
+archcast.exe doctor || (pause & exit /b 1)
+archcast.exe view --peer %PEER% --port 7101
 pause

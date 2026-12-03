@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=archcast
+GenericName=Screen sharing
+Comment=Direct P2P encrypted screen sharing (closed alpha)
+Exec=archcast
+Icon=archcast
+Terminal=false
+Categories=Network;VideoConference;
+StartupWMClass=archcast

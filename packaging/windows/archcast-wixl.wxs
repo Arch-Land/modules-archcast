@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Linux-buildable variant of archcast.wxs for msitools' wixl (WiX 3 syntax).
+     Used by packaging/windows/build-windows-on-linux.sh. Same UpgradeCode as the CI MSI, so
+     either one upgrades the other. Difference: no firewall exception (wixl has no firewall
+     extension), so Windows may ask once on first use. -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="archcast" Manufacturer="Arch-Land" Version="$(var.Version)"
+           UpgradeCode="1fc1be71-c5f1-46a5-b47b-9788a8100792" Language="1033">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine"
+             Description="archcast (closed alpha)" Manufacturer="Arch-Land" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of archcast is already installed." />
+    <Media Id="1" Cabinet="archcast.cab" EmbedCab="yes" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="archcast">
+          <Component Id="MainExe" Guid="*" Win64="yes">
+            <File Id="ArchcastExe" Name="archcast.exe" Source="$(var.ExePath)" KeyPath="yes">
+              <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="archcast"
+                        Description="Direct P2P screen sharing (closed alpha)" WorkingDirectory="INSTALLFOLDER" />
+              <Shortcut Id="DesktopShortcut" Directory="DesktopFolder" Name="archcast"
+                        Description="Direct P2P screen sharing (closed alpha)" WorkingDirectory="INSTALLFOLDER" />
+            </File>
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder" />
+      <Directory Id="DesktopFolder" />
+    </Directory>
+
+    <Feature Id="Main" Level="1">
+      <ComponentRef Id="MainExe" />
+      <ComponentGroupRef Id="CG.ffmpeg" />
+    </Feature>
+  </Product>
+</Wix>

@@ -1,22 +1,19 @@
 name: build
-# Pull request / manual run: build + test everything, upload as workflow artifacts.
-# Push a tag vX.Y.Z (matching Cargo.toml): the same, plus publish a GitHub Release with
+# Runs ONCE per pull request, right before merging, not on every commit:
+#   - add the label `run-ci` to the PR (remove + re-add it to run again), or
+#   - mark a draft PR "Ready for review", or
+#   - start it by hand (Actions > build > Run workflow).
+# It builds + tests everything and uploads the files as workflow artifacts.
+# Pushing a tag vX.Y.Z (matching Cargo.toml) does the same and publishes a GitHub Release with
 #   - archcast-X.Y.Z-x64.msi             (Windows installer)
 #   - archcast-X.Y.Z-portable.exe         (Windows, no install)
 #   - archcast-X.Y.Z-1-x86_64.pkg.tar.zst (Arch: sudo pacman -U <file>)
-#
-# Exactly one run per change: branch pushes are covered by their pull request (no separate
-# push run), merges to main don't rebuild (the release tag does), and a newer commit on the
-# same PR cancels the older still-running build.
 on:
   pull_request:
+    types: [labeled, ready_for_review]
   push:
     tags: ['v*']
   workflow_dispatch:
-
-concurrency:
-  group: build-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Third-party actions are pinned to full commit SHAs (tag in the comment) so a moved tag can't
 # change what runs here. All of them run on Node 24.
@@ -25,6 +22,7 @@ permissions:
 
 jobs:
   audit:
+    needs: version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -34,6 +32,11 @@ jobs:
           cargo audit --deny warnings
 
   version:
+    # other labels being added must not start a build
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.action == 'ready_for_review' ||
+      (github.event.action == 'labeled' && github.event.label.name == 'run-ci')
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.v.outputs.version }}

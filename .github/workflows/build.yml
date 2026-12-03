@@ -86,12 +86,15 @@ jobs:
       - name: Build MSI
         run: |
           # WiX 7 binaries are under the Open Source Maintenance Fee EULA (fee only for users with
-          # revenue >= US$10k/yr; https://wixtoolset.org/osmf/). Accepted by the repo owner;
-          # -acceptEula accepts it for this invocation only, without writing an acceptance file.
+          # revenue >= US$10k/yr; https://wixtoolset.org/osmf/). Accepted by the repo owner.
+          # The acceptance is recorded on this throwaway CI runner only.
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ErrorActionPreference = 'Stop'
           dotnet tool install --global wix --version 7.0.1
+          wix eula accept wix7
           wix extension add -g WixToolset.Firewall.wixext/7.0.1
           wix --version
-          wix build -acceptEula wix7 packaging/windows/archcast.wxs -arch x64 -ext WixToolset.Firewall.wixext `
+          wix build packaging/windows/archcast.wxs -arch x64 -ext WixToolset.Firewall.wixext `
             -d Version=$env:VERSION -d ExePath=staging/archcast.exe -d FfmpegDir=$((Resolve-Path ffbundle).Path) `
             -o dist/archcast-$env:VERSION-x64.msi
           if ($LASTEXITCODE -ne 0) { exit 1 }

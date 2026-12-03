@@ -1,100 +1,621 @@
-//! archcast-proto: throwaway local prototype. NOT for distribution.
+//! archcast-proto: closed-alpha prototype. NOT for distribution.
 //!
-//! share: captures the Wayland output with `grim` (wlroots screencopy, e.g. Hyprland)
-//!        and streams raw PPM frames to 127.0.0.1:7777.
-//! view:  connects to 127.0.0.1:7777 and pipes the frames into `ffplay`.
+//! Direct peer-to-peer screen sharing between two machines, no servers, no relays.
 //!
-//! No network beyond loopback. No config, no telemetry, no persistence.
-//! Stop with Ctrl+C on the sharer, or close the viewer window.
+//! Transport: SRT (UDP) built into ffmpeg/ffplay, AES-256 encrypted with a shared passphrase
+//! (`--key` / ARCHCAST_KEY). Wrong key => SRT handshake rejected.
+//!
+//! NAT traversal: ffmpeg's own SRT "rendezvous" mode is unusable (it binds the *remote* IP), so
+//! this program does the UDP hole punching itself and forwards packets:
+//!
+//!   ffmpeg/ffplay <-SRT-> 127.0.0.1 <-> [archcast UDP :PORT] <=== internet, direct ===> peer
+//!
+//! Both sides bind the same UDP port and fire small "punch" packets at each other until one
+//! arrives; both NATs then have a mapping and SRT flows directly. Packets whose source IP is not
+//! `--peer` are dropped. If both NATs are strict (symmetric/CGNAT), forward the UDP port on one
+//! router, or use a mesh VPN (Tailscale/ZeroTier) and give its IP as --peer.
+//!
+//! Capture:
+//!   - Windows: ffmpeg `gdigrab` (whole desktop, or `--region WxH+X+Y` for one monitor).
+//!   - Linux (wlroots/Hyprland): one long-lived `wf-recorder` piped into ffmpeg
+//!     (Hyprland asks for screencopy once: "Allow until the app exits").
+//!   - `--test-source`: synthetic test pattern, no capture at all (for connectivity tests).
+//!
+//! Watch: `ffplay` window. Record: ffmpeg stream copy to a file.
+//!
+//! Two-way = run `share` and `view` at the same time on two different ports.
+//! Zero crates: std + external ffmpeg/ffplay (+ wf-recorder on Linux).
 
 use std::env;
-use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::process::{Command, Stdio};
-use std::thread::sleep;
-use std::time::Duration;
+use std::io;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+use std::process::{Child, Command, ExitCode, Stdio};
 
-const ADDR: &str = "127.0.0.1:7777";
-const FPS_DELAY: Duration = Duration::from_millis(200); // ~5 fps, deliberately simple
+const DEFAULT_PORT: u16 = 7001;
 
-fn main() -> io::Result<()> {
-    let args: Vec<String> = env::args().collect();
-    match args.get(1).map(String::as_str) {
-        Some("share") => share(args.get(2).and_then(|n| n.parse().ok())),
-        Some("view") => view(),
-        Some("record") => record(args.get(2).map(String::as_str).unwrap_or("viewer.mp4")),
-        _ => {
-            eprintln!("usage: archcast-proto <share [frames]|view|record [out.mp4]>");
-            Ok(())
+const USAGE: &str = "\
+archcast-proto (closed alpha) - direct P2P screen share over encrypted SRT
+
+USAGE:
+  archcast-proto share  --peer HOST [options]   send your screen to HOST
+  archcast-proto view   --peer HOST [options]   watch HOST's screen
+  archcast-proto record --peer HOST [options] [--out FILE]   save HOST's stream
+  archcast-proto doctor                         check ffmpeg/ffplay/capture tools
+
+CONNECTION:
+  --peer HOST        the other person's public IP (or Tailscale/LAN IP). REQUIRED
+  --port N           base UDP port, same on both sides (default 7001). Uses N..N+7
+                     (ports hop every 12 s in sync with the clock until the peers meet)
+  --key SECRET       shared passphrase, 10..64 chars, MUST match on both sides
+                     (or set env ARCHCAST_KEY)
+  --latency MS       SRT buffer for retransmits (default 300)
+  --bind IP          local IP to bind (default all). Mainly for same-machine tests
+
+SHARE OPTIONS:
+  --fps N            frames per second (default 30)
+  --bitrate RATE     max video bitrate (default 4M)
+  --max-width N      downscale if wider (default 1920)
+  --region WxH+X+Y   Windows: capture only this rectangle (e.g. one monitor 1920x1080+1920+0)
+  --output NAME      Linux: monitor name for wf-recorder (e.g. DP-1)
+  --test-source      send a synthetic test pattern instead of the screen
+  --seconds N        stop after N seconds
+
+OTHER:
+  --out FILE         record: output file (default archcast-<unix time>.mkv)
+  --dry-run          print the ffmpeg/ffplay commands instead of running them
+
+TWO-WAY: run share AND view at once with ports at least 8 apart, e.g.
+  A: share --peer B --port 7001     A: view --peer B --port 7101
+  B: view  --peer A --port 7001     B: share --peer A --port 7101
+
+Both computers' clocks must be in sync (normal NTP is fine; a few seconds off breaks it).
+";
+
+struct Opts {
+    peer: Option<String>,
+    port: u16,
+    key: String,
+    latency_ms: u64,
+    bind: Option<IpAddr>,
+    fps: u32,
+    bitrate: String,
+    max_width: u32,
+    region: Option<String>,
+    output: Option<String>,
+    test_source: bool,
+    seconds: Option<u64>,
+    out: Option<String>,
+    dry_run: bool,
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let Some(cmd) = args.first().cloned() else {
+        eprint!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    if matches!(cmd.as_str(), "-h" | "--help" | "help") {
+        print!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    if cmd == "doctor" {
+        return if doctor() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
+    let opts = match parse(&args[1..]) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: {e}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let res = match cmd.as_str() {
+        "share" => share(&opts),
+        "view" => view(&opts),
+        "record" => record(&opts),
+        other => {
+            eprintln!("unknown command '{other}'\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match res {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("error: {e}");
+            if e.kind() == io::ErrorKind::NotFound {
+                eprintln!("hint: is ffmpeg/ffplay{} installed and on PATH?",
+                          if cfg!(windows) { "" } else { "/wf-recorder" });
+            }
+            ExitCode::FAILURE
         }
     }
 }
 
-/// `max_frames`: stop cleanly after N frames (lets the test finalize the MP4 via EOF).
-fn share(max_frames: Option<u64>) -> io::Result<()> {
-    let listener = TcpListener::bind(ADDR)?; // loopback only
-    eprintln!("[share] listening on {ADDR} (loopback). Start the viewer now.");
-    let (stream, peer) = listener.accept()?;
-    eprintln!("[share] viewer connected from {peer}. Ctrl+C to stop.");
+fn parse(args: &[String]) -> Result<Opts, String> {
+    let mut o = Opts {
+        peer: None,
+        port: DEFAULT_PORT,
+        key: env::var("ARCHCAST_KEY").unwrap_or_default(),
+        latency_ms: 300,
+        bind: None,
+        fps: 30,
+        bitrate: "4M".into(),
+        max_width: 1920,
+        region: None,
+        output: None,
+        test_source: false,
+        seconds: None,
+        out: None,
+        dry_run: false,
+    };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = |name: &str| it.next().cloned().ok_or(format!("{name} needs a value"));
+        match a.as_str() {
+            "--peer" => o.peer = Some(val(a)?),
+            "--port" => o.port = num(&val(a)?, a)?,
+            "--key" => o.key = val(a)?,
+            "--latency" => o.latency_ms = num(&val(a)?, a)?,
+            "--bind" => o.bind = Some(num(&val(a)?, a)?),
+            "--fps" => o.fps = num(&val(a)?, a)?,
+            "--bitrate" => o.bitrate = val(a)?,
+            "--max-width" => o.max_width = num(&val(a)?, a)?,
+            "--region" => o.region = Some(val(a)?),
+            "--output" => o.output = Some(val(a)?),
+            "--test-source" => o.test_source = true,
+            "--seconds" => o.seconds = Some(num(&val(a)?, a)?),
+            "--out" => o.out = Some(val(a)?),
+            "--dry-run" => o.dry_run = true,
+            x => return Err(format!("unknown option '{x}'")),
+        }
+    }
+    let klen = o.key.chars().count();
+    if !(10..=64).contains(&klen) {
+        return Err("a shared key of 10..64 characters is required (--key or ARCHCAST_KEY)".into());
+    }
+    if o.peer.is_none() {
+        return Err("--peer HOST is required".into());
+    }
+    Ok(o)
+}
 
-    let mut out = BufWriter::new(stream);
-    let mut sent = 0u64;
+fn num<T: std::str::FromStr>(s: &str, name: &str) -> Result<T, String> {
+    s.parse().map_err(|_| format!("{name}: '{s}' is not a valid number"))
+}
+
+/// Percent-encode everything except unreserved chars, so any passphrase survives the URL.
+fn pct(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Direct P2P link: UDP hole punching + local forwarder. SRT (encryption, retransmits) runs
+// end-to-end between the two ffmpeg/ffplay processes; this only moves opaque UDP packets.
+// ---------------------------------------------------------------------------------------------
+
+const PUNCH: &[u8] = b"archcast-punch-v1";
+/// Port hopping schedule (both sides compute it from the wall clock, so keep clocks NTP-synced).
+const WINDOW_SECS: u64 = 12;
+/// First part of each window: punch with a small TTL, so packets open OUR NAT but die before
+/// reaching the peer's router (an unsolicited packet arriving there would make its NAT remap the
+/// peer's port and break the punch).
+const LOW_TTL_SECS: u64 = 3;
+const PORT_SLOTS: u64 = 8;
+const KEEPALIVE: Duration = Duration::from_secs(1);
+const LINK_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn unix_now() -> Duration {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
+}
+
+fn punch_ttl() -> u32 {
+    env::var("ARCHCAST_PUNCH_TTL").ok().and_then(|v| v.parse().ok()).unwrap_or(3)
+}
+
+/// The established WAN path, shared with the local->peer thread.
+type Path = Arc<Mutex<Option<(UdpSocket, SocketAddr)>>>;
+
+/// Starts the link in background threads. `app` = local address of the SRT listener to deliver
+/// incoming packets to (share side); None = learn it from the first local packet (view side).
+/// Returns the 127.0.0.1 port the local ffmpeg/ffplay must talk to.
+fn start_link(o: &Opts, app: Option<SocketAddr>) -> io::Result<u16> {
+    let host = o.peer.as_deref().expect("peer checked in parse");
+    let peer_ip: IpAddr = (host, o.port)
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("cannot resolve {host}")))?
+        .ip();
+    let local = UdpSocket::bind("127.0.0.1:0")?;
+    let local_port = local.local_addr()?.port();
+    let app = Arc::new(Mutex::new(app));
+    let path: Path = Arc::new(Mutex::new(None));
+
+    // local app -> peer
+    {
+        let (local, app, path) = (local.try_clone()?, app.clone(), path.clone());
+        thread::spawn(move || {
+            let mut buf = vec![0u8; 65536];
+            loop {
+                let Ok((n, src)) = local.recv_from(&mut buf) else { continue };
+                if !src.ip().is_loopback() {
+                    continue;
+                }
+                *app.lock().unwrap() = Some(src);
+                if let Some((wan, to)) = &*path.lock().unwrap() {
+                    let _ = wan.send_to(&buf[..n], *to);
+                }
+            }
+        });
+    }
+    // peer -> local app, plus punching / port hopping / keepalive
+    let (base, bind_ip) = (o.port, o.bind);
+    thread::spawn(move || link_manager(base, bind_ip, peer_ip, local, app, path));
+    eprintln!(
+        "[link] punching to {peer_ip} on UDP {base}..{} (clock-synced port hopping, keep clocks NTP-synced)",
+        base as u64 + PORT_SLOTS - 1
+    );
+    Ok(local_port)
+}
+
+fn link_manager(base: u16, bind_ip: Option<IpAddr>, peer_ip: IpAddr, local: UdpSocket, app: Arc<Mutex<Option<SocketAddr>>>, path: Path) {
+    let started = Instant::now();
+    let mut last_log = Instant::now();
+    let mut buf = vec![0u8; 65536];
     loop {
-        if max_frames.is_some_and(|m| sent >= m) {
-            eprintln!("[share] sent {sent} frames, done");
-            return Ok(());
+        let now = unix_now();
+        let window = now.as_secs() / WINDOW_SECS;
+        let window_start = Duration::from_secs(window * WINDOW_SECS);
+        let window_end = window_start + Duration::from_secs(WINDOW_SECS);
+        let port = base + (window % PORT_SLOTS) as u16;
+        let bind: SocketAddr = match bind_ip {
+            Some(ip) => SocketAddr::new(ip, port),
+            None if peer_ip.is_ipv6() => ([0u16; 8], port).into(),
+            None => ([0, 0, 0, 0], port).into(),
+        };
+        let sock = match UdpSocket::bind(bind) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[link] cannot bind UDP {port}: {e} (skipping this slot)");
+                thread::sleep(window_end.saturating_sub(unix_now()));
+                continue;
+            }
+        };
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
+        let normal_ttl = sock.ttl().unwrap_or(64);
+        let peer = SocketAddr::new(peer_ip, port);
+
+        // ---- punching phase
+        let mut remote = None;
+        let mut last_punch = Instant::now() - Duration::from_secs(1);
+        while unix_now() < window_end {
+            let low = unix_now() < window_start + Duration::from_secs(LOW_TTL_SECS);
+            if last_punch.elapsed() >= Duration::from_millis(200) {
+                let _ = sock.set_ttl(if low { punch_ttl() } else { normal_ttl });
+                let _ = sock.send_to(PUNCH, peer);
+                last_punch = Instant::now();
+            }
+            if let Ok((_, src)) = sock.recv_from(&mut buf) {
+                if src.ip() == peer_ip {
+                    remote = Some(src);
+                    break;
+                }
+            }
         }
-        sent += 1;
-        let frame = Command::new("grim").args(["-t", "ppm", "-"]).output()?;
-        if !frame.status.success() {
-            return Err(io::Error::other("grim failed; is it installed and are you on wlroots/Hyprland?"));
+        let _ = sock.set_ttl(normal_ttl);
+        let Some(mut remote) = remote else {
+            if last_log.elapsed() >= Duration::from_secs(20) {
+                eprintln!(
+                    "[link] no answer from {peer_ip} yet ({}s). Other side running? Same --port? \
+                     Clocks in sync? Firewall?",
+                    started.elapsed().as_secs()
+                );
+                last_log = Instant::now();
+            }
+            continue;
+        };
+
+        // ---- connected: forward until the peer goes silent
+        eprintln!("[link] direct path OPEN: local UDP {port} <-> {remote}");
+        let _ = sock.send_to(PUNCH, remote);
+        *path.lock().unwrap() = sock.try_clone().ok().map(|s| (s, remote));
+        let mut last_rx = Instant::now();
+        let mut last_tx = Instant::now();
+        while last_rx.elapsed() < LINK_TIMEOUT {
+            if last_tx.elapsed() >= KEEPALIVE {
+                let _ = sock.send_to(PUNCH, remote);
+                last_tx = Instant::now();
+            }
+            let Ok((n, src)) = sock.recv_from(&mut buf) else { continue };
+            if src.ip() != peer_ip {
+                continue; // only the peer may talk to us
+            }
+            last_rx = Instant::now();
+            if src != remote {
+                remote = src; // NAT rebinding
+                *path.lock().unwrap() = sock.try_clone().ok().map(|s| (s, remote));
+            }
+            if &buf[..n] == PUNCH {
+                continue;
+            }
+            if let Some(a) = *app.lock().unwrap() {
+                let _ = local.send_to(&buf[..n], a);
+            }
         }
-        // PPM is self-delimiting, so frames can be concatenated without extra framing.
-        out.write_all(&frame.stdout)?;
-        out.flush()?; // a write error here means the viewer went away
-        sleep(FPS_DELAY);
+        *path.lock().unwrap() = None;
+        eprintln!("[link] peer silent for {}s, link lost; re-punching", LINK_TIMEOUT.as_secs());
+        last_log = Instant::now();
     }
 }
 
-fn view() -> io::Result<()> {
-    let ffplay = Command::new("ffplay")
-        .args(["-loglevel", "warning", "-window_title", "archcast-proto",
-               "-f", "image2pipe", "-framerate", "5", "-i", "-"])
-        .stdin(Stdio::piped())
-        .spawn()?;
-    pump(ffplay)
+fn free_local_port() -> io::Result<u16> {
+    Ok(UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port())
 }
 
-/// Viewer that writes exactly what it receives to an MP4 (used by the automated test).
-fn record(out: &str) -> io::Result<()> {
-    let ffmpeg = Command::new("ffmpeg")
-        .args(["-loglevel", "warning", "-y", "-f", "image2pipe", "-framerate", "5", "-i", "-",
-               "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", out])
-        .stdin(Stdio::piped())
-        .spawn()?;
-    pump(ffmpeg)
+fn srt_params(o: &Opts) -> String {
+    format!(
+        "transtype=live&latency={}&pbkeylen=32&enforced_encryption=1&passphrase={}",
+        o.latency_ms * 1000,
+        pct(&o.key)
+    )
 }
 
-fn pump(mut child: std::process::Child) -> io::Result<()> {
-    let stream = TcpStream::connect(ADDR)?;
-    eprintln!("[view] connected to {ADDR}");
-    let mut sink = child.stdin.take().expect("child stdin");
-    let mut ffplay = child;
+/// Share side: local ffmpeg is the SRT listener (it waits as long as needed, so wf-recorder and
+/// its Hyprland permission are never restarted).
+fn share_url(o: &Opts, port: u16) -> String {
+    format!("srt://127.0.0.1:{port}?mode=listener&{}", srt_params(o))
+}
 
-    let mut src = BufReader::new(stream);
-    let mut buf = [0u8; 64 * 1024];
+/// View side: local ffplay/ffmpeg is the SRT caller, retried until the sharer is up.
+fn view_url(o: &Opts, port: u16) -> String {
+    format!("srt://127.0.0.1:{port}?mode=caller&connect_timeout=15000&{}", srt_params(o))
+}
+
+fn describe(o: &Opts, what: &str) {
+    eprintln!(
+        "[{what}] peer {} UDP port {}, SRT AES-256 encrypted",
+        o.peer.as_deref().unwrap_or("-"),
+        o.port
+    );
+}
+
+/// Shared encoder args (H.264, low latency, frequent keyframes so packet loss recovers fast).
+fn x264_args(o: &Opts) -> Vec<String> {
+    let w = o.max_width;
+    let mut v: Vec<String> = vec![
+        "-vf".into(),
+        format!("scale='trunc(min({w},iw)/2)*2':-2,format=yuv420p"),
+        "-c:v".into(), "libx264".into(),
+        "-preset".into(), "veryfast".into(),
+        "-tune".into(), "zerolatency".into(),
+        "-g".into(), (o.fps * 2).to_string(),
+        "-maxrate".into(), o.bitrate.clone(),
+        "-bufsize".into(), o.bitrate.clone(),
+        "-crf".into(), "23".into(),
+    ];
+    if let Some(s) = o.seconds {
+        v.extend(["-t".into(), s.to_string()]);
+    }
+    v
+}
+
+fn share(o: &Opts) -> io::Result<bool> {
+    describe(o, "share");
+    let app_port = free_local_port()?;
+    if !o.dry_run {
+        // ffmpeg listens on app_port; the link delivers peer packets there and ffmpeg's replies
+        // come back to the link socket automatically (it answers the packet source).
+        start_link(o, Some(([127, 0, 0, 1], app_port).into()))?;
+    }
+    let out = vec!["-f".into(), "mpegts".into(), share_url(o, app_port)];
+    if !o.dry_run {
+        eprintln!("[share] waiting for the viewer to connect...");
+    }
+    if o.test_source {
+        let mut a = s(&["-hide_banner", "-loglevel", "warning", "-stats", "-re", "-f", "lavfi", "-i"]);
+        a.push(format!("testsrc2=size=1280x720:rate={}", o.fps));
+        a.extend(x264_args(o));
+        a.extend(out);
+        return run("ffmpeg", a, o.dry_run);
+    }
+    if cfg!(windows) { share_windows(o, out) } else { share_wayland(o, out) }
+}
+
+fn share_windows(o: &Opts, out: Vec<String>) -> io::Result<bool> {
+    let mut a = s(&["-hide_banner", "-loglevel", "warning", "-stats",
+                    "-f", "gdigrab", "-draw_mouse", "1"]);
+    a.extend(["-framerate".into(), o.fps.to_string()]);
+    if let Some(r) = &o.region {
+        let (size, x, y) = parse_region(r).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "--region must look like 1920x1080+0+0")
+        })?;
+        a.extend(["-offset_x".into(), x, "-offset_y".into(), y, "-video_size".into(), size]);
+    }
+    a.extend(["-i".into(), "desktop".into()]);
+    a.extend(x264_args(o));
+    a.extend(out);
+    run("ffmpeg", a, o.dry_run)
+}
+
+/// "1920x1080+1920+0" -> ("1920x1080", "1920", "0"). Offsets may be negative ("+-1920").
+fn parse_region(r: &str) -> Option<(String, String, String)> {
+    let mut parts = r.splitn(3, '+');
+    let size = parts.next()?;
+    let x: i64 = parts.next()?.parse().ok()?;
+    let y: i64 = parts.next()?.parse().ok()?;
+    let (w, h) = size.split_once('x')?;
+    w.parse::<u32>().ok()?;
+    h.parse::<u32>().ok()?;
+    Some((size.to_string(), x.to_string(), y.to_string()))
+}
+
+/// wf-recorder (one long-lived process => one Hyprland prompt) encodes, ffmpeg only remuxes to SRT.
+fn share_wayland(o: &Opts, out: Vec<String>) -> io::Result<bool> {
+    let mut rec = s(&["-y", "-r"]);
+    rec.push(o.fps.to_string());
+    if let Some(output) = &o.output {
+        rec.extend(["-o".into(), output.clone()]);
+    }
+    rec.extend(s(&["-c", "libx264", "-x", "yuv420p",
+                   "-p", "preset=veryfast", "-p", "tune=zerolatency", "-p", "crf=23"]));
+    rec.extend(["-p".into(), format!("g={}", o.fps * 2)]);
+    rec.extend(["-p".into(), format!("maxrate={}", o.bitrate)]);
+    rec.extend(["-p".into(), format!("bufsize={}", o.bitrate)]);
+    rec.extend(s(&["-m", "mpegts", "-f", "/dev/stdout"]));
+
+    let mut ff = s(&["-hide_banner", "-loglevel", "warning", "-stats",
+                     "-fflags", "nobuffer", "-f", "mpegts", "-i", "-", "-c", "copy"]);
+    if let Some(sec) = o.seconds {
+        ff.extend(["-t".into(), sec.to_string()]);
+    }
+    ff.extend(out);
+
+    if o.dry_run {
+        println!("{} | {}", show("wf-recorder", &rec), show("ffmpeg", &ff));
+        return Ok(true);
+    }
+    eprintln!("[share] Hyprland will ask ONCE: pick 'Allow until the app exits'.");
+    let mut wf = Command::new("wf-recorder")
+        .args(&rec)
+        .stdin(Stdio::null()) // never block on wf-recorder's interactive output picker
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()?;
+    let pipe = wf.stdout.take().expect("wf-recorder stdout");
+    let mut ffc = Command::new("ffmpeg").args(&ff).stdin(Stdio::from(pipe)).spawn()?;
+    let st = ffc.wait()?;
+    stop(&mut wf);
+    eprintln!("[share] ended: {st}");
+    Ok(st.success())
+}
+
+fn stop(c: &mut Child) {
+    #[cfg(unix)]
+    {
+        // SIGINT lets wf-recorder release the screencopy session cleanly.
+        let _ = Command::new("kill").args(["-INT", &c.id().to_string()]).status();
+        for _ in 0..20 {
+            if matches!(c.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let _ = c.kill();
+    let _ = c.wait();
+}
+
+fn view(o: &Opts) -> io::Result<bool> {
+    describe(o, "view");
+    let port = if o.dry_run { 0 } else { start_link(o, None)? };
+    let mut a = s(&["-hide_banner", "-loglevel", "warning",
+                    "-window_title", "archcast", "-fflags", "nobuffer", "-flags", "low_delay",
+                    "-framedrop", "-f", "mpegts", "-i"]);
+    a.push(view_url(o, port));
+    run_retry("ffplay", a, o.dry_run)
+}
+
+fn record(o: &Opts) -> io::Result<bool> {
+    describe(o, "record");
+    let out = o.out.clone().unwrap_or_else(|| {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format!("archcast-{t}.mkv")
+    });
+    let port = if o.dry_run { 0 } else { start_link(o, None)? };
+    let mut a = s(&["-hide_banner", "-loglevel", "warning", "-stats", "-y", "-f", "mpegts", "-i"]);
+    a.push(view_url(o, port));
+    a.extend(s(&["-c", "copy"]));
+    a.push(out.clone());
+    eprintln!("[record] writing {out} (Ctrl+C to stop, file stays valid)");
+    run_retry("ffmpeg", a, o.dry_run)
+}
+
+fn s(v: &[&str]) -> Vec<String> {
+    v.iter().map(|x| x.to_string()).collect()
+}
+
+fn show(prog: &str, args: &[String]) -> String {
+    let q: Vec<String> = args
+        .iter()
+        .map(|a| if a.contains(|c: char| " &?'*;|()".contains(c)) { format!("\"{a}\"") } else { a.clone() })
+        .collect();
+    format!("{prog} {}", q.join(" "))
+}
+
+fn run(prog: &str, args: Vec<String>, dry: bool) -> io::Result<bool> {
+    if dry {
+        println!("{}", show(prog, &args));
+        return Ok(true);
+    }
+    let st = Command::new(prog).args(&args).status()?;
+    eprintln!("[{prog}] exited: {st}");
+    Ok(st.success())
+}
+
+/// Viewer side: the SRT caller gives up after its connect timeout, so keep retrying until the
+/// sharer appears. A run that lasted a while (= real session that ended) is not retried.
+fn run_retry(prog: &str, args: Vec<String>, dry: bool) -> io::Result<bool> {
+    if dry {
+        return run(prog, args, dry);
+    }
     loop {
-        let n = src.read(&mut buf)?;
-        if n == 0 {
-            eprintln!("[view] sharer closed the stream");
-            break;
+        let t = Instant::now();
+        let st = Command::new(prog).args(&args).status()?;
+        if st.success() || t.elapsed() > Duration::from_secs(30) {
+            eprintln!("[{prog}] exited: {st}");
+            return Ok(st.success());
         }
-        if sink.write_all(&buf[..n]).is_err() {
-            eprintln!("[view] window closed");
-            break;
+        eprintln!("[{prog}] could not connect yet ({st}); retrying. Same --key on both sides? Ctrl+C to quit.");
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// Checks the external tools this prototype needs, with install hints.
+fn doctor() -> bool {
+    let mut ok = true;
+    let out = |prog: &str, args: &[&str]| -> Option<String> {
+        let o = Command::new(prog).args(args).stdin(Stdio::null()).output().ok()?;
+        Some(String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr))
+    };
+    let hint = if cfg!(windows) {
+        "install the FULL build: winget install Gyan.FFmpeg  (then open a new terminal)"
+    } else {
+        "sudo pacman -S --needed ffmpeg"
+    };
+    match out("ffmpeg", &["-hide_banner", "-protocols"]) {
+        None => { eprintln!("[doctor] ffmpeg: NOT FOUND -> {hint}"); ok = false; }
+        Some(p) if !p.lines().any(|l| l.trim() == "srt") => {
+            eprintln!("[doctor] ffmpeg: found but WITHOUT SRT support -> {hint}"); ok = false;
+        }
+        Some(_) => eprintln!("[doctor] ffmpeg: ok (SRT supported)"),
+    }
+    match out("ffplay", &["-version"]) {
+        None => { eprintln!("[doctor] ffplay: NOT FOUND (needed to watch) -> {hint}"); ok = false; }
+        Some(_) => eprintln!("[doctor] ffplay: ok"),
+    }
+    if cfg!(windows) {
+        match out("ffmpeg", &["-hide_banner", "-devices"]) {
+            Some(d) if d.contains("gdigrab") => eprintln!("[doctor] gdigrab screen capture: ok"),
+            _ => { eprintln!("[doctor] gdigrab missing (needed to share) -> {hint}"); ok = false; }
+        }
+    } else {
+        match out("wf-recorder", &["--version"]) {
+            None => eprintln!("[doctor] wf-recorder: NOT FOUND (only needed to share) -> sudo pacman -S wf-recorder"),
+            Some(_) => eprintln!("[doctor] wf-recorder: ok"),
         }
     }
-    drop(sink); // EOF to ffplay so it exits
-    ffplay.wait()?;
-    Ok(())
+    eprintln!("[doctor] local clock (UTC unix): {}s  <- compare with your peer, must be within ~2 s",
+              unix_now().as_secs());
+    eprintln!("[doctor] {}", if ok { "all good" } else { "fix the items above" });
+    ok
 }

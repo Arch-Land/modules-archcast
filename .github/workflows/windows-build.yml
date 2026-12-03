@@ -1,0 +1,22 @@
+name: windows-build
+# Builds archcast-proto.exe and bundles it with the helper .bat files.
+# Download from the run's "Artifacts" section and send the zip to the Windows tester.
+on:
+  push:
+    branches: [develop]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build --release --locked
+      - shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/archcast-proto.exe, windows/*.bat dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archcast-windows
+          path: dist/

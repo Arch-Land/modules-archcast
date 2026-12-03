@@ -1,5 +1,5 @@
-<!-- WiX v5 installer. Built by CI:
-     wix build packaging/windows/archcast.wxs -arch x64 -ext WixToolset.Firewall.wixext
+<!-- WiX v7 installer. Built by CI:
+     wix build -acceptEula wix7 packaging/windows/archcast.wxs -arch x64 -ext WixToolset.Firewall.wixext
        -d Version=X.Y.Z -d ExePath=path\to\archcast.exe -d FfmpegDir=path\to\ffmpeg-bundle -o archcast.msi
      FfmpegDir holds ffmpeg.exe, ffplay.exe, their DLLs and LICENSE.txt; they are installed next
      to archcast.exe, where archcast looks first. Nothing to download or install separately. -->

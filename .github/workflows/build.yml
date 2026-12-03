@@ -1,15 +1,22 @@
 name: build
-# Push to develop / PR / manual run: build everything, upload as workflow artifacts.
-# Push a tag vX.Y.Z (matching Cargo.toml): additionally publish a GitHub Release with
+# Pull request / manual run: build + test everything, upload as workflow artifacts.
+# Push a tag vX.Y.Z (matching Cargo.toml): the same, plus publish a GitHub Release with
 #   - archcast-X.Y.Z-x64.msi             (Windows installer)
 #   - archcast-X.Y.Z-portable.exe         (Windows, no install)
 #   - archcast-X.Y.Z-1-x86_64.pkg.tar.zst (Arch: sudo pacman -U <file>)
+#
+# Exactly one run per change: branch pushes are covered by their pull request (no separate
+# push run), merges to main don't rebuild (the release tag does), and a newer commit on the
+# same PR cancels the older still-running build.
 on:
-  push:
-    branches: [develop]
-    tags: ['v*']
   pull_request:
+  push:
+    tags: ['v*']
   workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Third-party actions are pinned to full commit SHAs (tag in the comment) so a moved tag can't
 # change what runs here. All of them run on Node 24.

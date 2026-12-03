@@ -229,6 +229,11 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
       - name: Pick source run and commit
         id: src
         env:
@@ -244,8 +249,24 @@ jobs:
             bad=$(gh api "repos/$GH_REPO/actions/runs/$FROM_RUN/jobs" --jq \
               '[.jobs[] | select((.name | test("release"; "i")) | not) | select(.conclusion != "success") | .name] | join(", ")')
             [ -z "$bad" ] || { echo "::error::run $FROM_RUN has build jobs that did not succeed: $bad"; exit 1; }
+            # Tag the commit this workflow runs on, not the run's own commit: the workflow token
+            # may not create a tag on a commit whose .github/workflows differ from the default
+            # branch (HTTP 403). Allowed only if the app itself is identical: nothing but CI
+            # files and docs may differ between the two commits.
+            target=${{ github.sha }}
+            if [ "$sha" != "$target" ]; then
+              git merge-base --is-ancestor "$sha" "$target" || {
+                echo "::error::run $FROM_RUN built $sha, which is not part of ${{ github.ref_name }}"; exit 1; }
+              changed=$(git diff --name-only "$sha" "$target" | grep -vE '^\.github/|\.md$' || true)
+              if [ -n "$changed" ]; then
+                echo "::error::the code changed since run $FROM_RUN built it, so its files would not match the tag:"
+                echo "$changed"
+                echo "::error::use action build-and-release instead"; exit 1
+              fi
+              echo "run $FROM_RUN built $sha; only CI/docs changed since, tagging $target"
+            fi
             echo "run=$FROM_RUN" >> "$GITHUB_OUTPUT"
-            echo "sha=$sha" >> "$GITHUB_OUTPUT"
+            echo "sha=$target" >> "$GITHUB_OUTPUT"
           else
             echo "run=${{ github.run_id }}" >> "$GITHUB_OUTPUT"
             echo "sha=${{ github.sha }}" >> "$GITHUB_OUTPUT"

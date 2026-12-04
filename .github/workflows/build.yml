@@ -103,6 +103,9 @@ jobs:
           Compress-Archive ffbundle\* ffbundle.zip
           Get-ChildItem ffbundle, ffbundle.zip | Format-Table Name, Length
 
+      - name: Unit tests (incl. two authenticated links over loopback)
+        run: cargo test --release --locked
+
       - name: Build (exe for the MSI, ffmpeg installed next to it)
         run: |
           cargo build --release --locked
@@ -151,10 +154,10 @@ jobs:
           $d = Start-Process $exe -ArgumentList "doctor" -Wait -NoNewWindow -PassThru -RedirectStandardError doctor.log
           Get-Content doctor.log
           if ($d.ExitCode -ne 0) { throw "doctor failed" }
-          $share = Start-Process $exe -ArgumentList "share --bind 127.0.0.1 --peer 127.0.0.2 --test-source --seconds 6" `
+          $share = Start-Process $exe -ArgumentList "share 127.0.0.2 --bind 127.0.0.1 --test-source --seconds 6" `
             -NoNewWindow -PassThru -RedirectStandardError share.log -RedirectStandardOutput share.out
           Start-Sleep 1
-          $rec = Start-Process $exe -ArgumentList "record --bind 127.0.0.2 --peer 127.0.0.1 --out e2e.mkv" `
+          $rec = Start-Process $exe -ArgumentList "record 127.0.0.1 --bind 127.0.0.2 --out e2e.mkv" `
             -NoNewWindow -PassThru -RedirectStandardError rec.log -RedirectStandardOutput rec.out
           if (-not $rec.WaitForExit(120000)) { $rec.Kill() }
           if (-not $share.WaitForExit(30000)) { $share.Kill() }
@@ -164,6 +167,22 @@ jobs:
           "recorded $len bytes"
           if ($len -lt 100000) { throw "recording too small" }
           if (-not (Select-String -Path rec.log -Pattern "direct path OPEN" -Quiet)) { throw "link never opened" }
+          if ($rec.ExitCode -ne 0) { throw "record exited with $($rec.ExitCode)" }
+
+      - name: Real screen capture + encoder pick (informational, runner has no GPU)
+        continue-on-error: true
+        run: |
+          $exe = (Resolve-Path "dist/archcast-$env:VERSION-portable.exe").Path
+          $env:ARCHCAST_KEY = "ci-smoke-test-key"
+          $share = Start-Process $exe -ArgumentList "share 127.0.0.2 --bind 127.0.0.1 --seconds 5" `
+            -NoNewWindow -PassThru -RedirectStandardError cap-share.log -RedirectStandardOutput cap-share.out
+          Start-Sleep 1
+          $rec = Start-Process $exe -ArgumentList "record 127.0.0.1 --bind 127.0.0.2 --out cap.mkv" `
+            -NoNewWindow -PassThru -RedirectStandardError cap-rec.log -RedirectStandardOutput cap-rec.out
+          if (-not $rec.WaitForExit(120000)) { $rec.Kill() }
+          if (-not $share.WaitForExit(30000)) { $share.Kill() }
+          Get-Content cap-share.log | Where-Object { $_ -notmatch '^frame=' }
+          "recorded $((Get-Item cap.mkv -ErrorAction SilentlyContinue).Length) bytes of the real screen"
 
       - name: Install the MSI silently, check it, uninstall
         run: |
@@ -203,9 +222,20 @@ jobs:
       - name: Install with pacman and smoke test
         run: |
           pacman -U --noconfirm packaging/arch/archcast-*.pkg.tar.zst
-          archcast --help
-          ARCHCAST_KEY=ci-smoke-test-key archcast view --peer 127.0.0.1 --dry-run
+          archcast --version
           pacman -Ql archcast
+      - name: End-to-end test with the installed package (loopback P2P link, real ffmpeg)
+        run: |
+          export ARCHCAST_KEY=ci-smoke-test-key ARCHCAST_CONFIG=/tmp/archcast-ci.txt
+          archcast doctor
+          archcast share 127.0.0.2 --bind 127.0.0.1 --test-source --seconds 6 2> share.log &
+          sleep 1
+          timeout 120 archcast record 127.0.0.1 --bind 127.0.0.2 --out e2e.mkv 2> rec.log
+          wait
+          tr '\r' '\n' < share.log | grep -v '^frame='
+          tr '\r' '\n' < rec.log | grep -v '^size='
+          grep -q "direct path OPEN" rec.log
+          size=$(stat -c %s e2e.mkv); echo "recorded $size bytes"; [ "$size" -gt 100000 ]
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: archcast-arch
@@ -303,15 +333,15 @@ jobs:
           TARGET: ${{ steps.src.outputs.sha }}
         run: |
           cat > notes.md <<'NOTES'
-          Closed alpha build.
+          Release candidate: direct, encrypted P2P screen sharing between two people.
 
           **Windows:** `archcast-*-x64.msi` (installer: asks for admin once, adds Start menu + desktop shortcuts and a firewall exception) or `archcast-*-portable.exe` (no install, no admin, just run it). Everything is included (ffmpeg too); archcast itself always runs without admin rights.
 
           **Arch Linux:** `sudo pacman -U archcast-*-x86_64.pkg.tar.zst` (pulls in ffmpeg and wf-recorder).
 
-          Run `archcast` with no arguments for the GUI, or `archcast --help` for the command line. `SHA256SUMS.txt` lists the file checksums.
+          Both PCs need the same archcast version. Run `archcast` with no arguments for the GUI, or `archcast --help` for the command line (quick start: `archcast key new`, agree on one key, `archcast connect FRIEND_IP`). Uses the GPU video encoder when one works, otherwise the CPU. `SHA256SUMS.txt` lists the file checksums.
           NOTES
-          title="archcast $TAG (closed alpha)"
+          title="archcast $TAG"
           if gh release view "$TAG" >/dev/null 2>&1; then
             # already made by hand in the UI (or a re-run): attach/replace files, fix title + notes
             gh release upload "$TAG" dist/* --clobber

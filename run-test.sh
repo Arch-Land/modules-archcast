@@ -22,6 +22,7 @@ for t in bwrap wf-recorder ffmpeg alacritty cargo hyprctl jq; do
 done
 
 # Capture the focused monitor (where Alacritty opens). Override: OUTPUT=DP-1 ./run-test.sh
+# Encoder: auto (GPU if it works). Force one: ENCODER=cpu|vaapi|nvenc ./run-test.sh
 OUTPUT=${OUTPUT:-$(hyprctl -j monitors | jq -r '.[] | select(.focused) | .name')}
 echo "capturing output: $OUTPUT"
 
@@ -46,11 +47,11 @@ bwrap \
   --bind "$WL_SOCK" "/run/wl/$WAYLAND_DISPLAY" \
   --bind "$OUT" /out \
   --setenv PATH /usr/bin --setenv XDG_RUNTIME_DIR /run/wl --setenv WAYLAND_DISPLAY "$WAYLAND_DISPLAY" \
-  --setenv ARCHCAST_KEY "sandbox-test-key-$RANDOM$RANDOM" \
+  --setenv ARCHCAST_KEY "sandbox-test-key-$RANDOM$RANDOM" --setenv ARCHCAST_CONFIG /tmp/archcast.txt \
   /usr/bin/bash -c "
-    /app/archcast share --bind 127.0.0.1 --peer 127.0.0.2 --seconds $DUR --output $OUTPUT &
+    /app/archcast share 127.0.0.2 --bind 127.0.0.1 --seconds $DUR --monitor $OUTPUT --encoder ${ENCODER:-auto} &
     sleep 0.5
-    /app/archcast record --bind 127.0.0.2 --peer 127.0.0.1 --out /out/viewer.mp4
+    /app/archcast record 127.0.0.1 --bind 127.0.0.2 --out /out/viewer.mp4
     wait
   "
 

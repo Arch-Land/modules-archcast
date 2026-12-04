@@ -2,7 +2,7 @@
 Type=Application
 Name=archcast
 GenericName=Screen sharing
-Comment=Direct P2P encrypted screen sharing (closed alpha)
+Comment=Direct, encrypted screen sharing between two PCs
 Exec=archcast
 Icon=archcast
 Terminal=false

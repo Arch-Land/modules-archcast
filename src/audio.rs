@@ -200,7 +200,7 @@ impl Live {
     /// The sound input (goes after the video input).
     pub fn input_args(&self) -> Vec<String> {
         // nothing to probe (the format is given): no start-up delay
-        let mut a: Vec<String> = ["-thread_queue_size", "64", "-probesize", "32", "-analyzeduration", "0", "-f", "f32le"]
+        let mut a: Vec<String> = ["-probesize", "32", "-analyzeduration", "0", "-f", "f32le"]
             .map(String::from)
             .to_vec();
         let f = &self.feed;

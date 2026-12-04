@@ -8,6 +8,7 @@ license = "UNLICENSED"
 
 # GUI: egui/eframe (OpenGL backend). Link authentication: RustCrypto hmac/sha2, OS randomness:
 # getrandom, clean Ctrl+C: ctrlc. Video: external ffmpeg/ffplay (+ wf-recorder on Linux).
+# Sound: ffmpeg on Linux (PulseAudio/PipeWire); cpal (WASAPI loopback) on Windows.
 [dependencies]
 ctrlc = { version = "3.5.3", features = ["termination"] }
 ed25519-dalek = "3.0.0"
@@ -15,6 +16,9 @@ eframe = { version = "0.38.0", default-features = false, features = ["default_fo
 getrandom = "0.4.3"
 hmac = "0.13.0"
 sha2 = "0.11.3"
+
+[target.'cfg(windows)'.dependencies]
+cpal = "0.18.2"
 
 [features]
 # Windows portable build: embed ffmpeg/ffplay. Set ARCHCAST_FFMPEG_ZIP to a zip with

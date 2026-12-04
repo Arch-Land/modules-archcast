@@ -6,3 +6,4 @@
 /dist-local
 archcast-release-signing.pem
 *.pem
+.claude/worktrees/

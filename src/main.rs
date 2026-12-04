@@ -16,6 +16,7 @@ mod config;
 mod gui;
 mod link;
 mod media;
+mod nat;
 mod proc;
 mod update;
 
@@ -47,6 +48,7 @@ USAGE:
   archcast key set [KEY]           save the key my friend sent me (asks if KEY is omitted)
   archcast key show                show the saved key and its check code
   archcast doctor                  check tools, GPU encoders, clock
+  archcast nat-test [--port N]     test what my router does (can a direct connection work?)
   archcast update [--check]        install the newest release in place (signature-checked)
   archcast --version
 
@@ -70,6 +72,7 @@ OPTIONS (default: from the settings file, which the GUI also uses):
   --test-source     send a test pattern (and a beep) instead of the screen
   --no-audio        share/connect: don't send my computer's sound (default: send it)
   --no-share / --no-view   connect: start with sharing / watching off
+  --upnp            ask my router (UPnP) to forward the UDP ports while connected
   --latency MS|auto video buffer for retransmissions (default auto: ~4x the measured round trip,
                     min 80 ms; set e.g. 400 if the video stutters on a bad connection)
   --out FILE        record: output file (default archcast-<time>.mkv)
@@ -127,6 +130,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "doctor" => exit(doctor()),
+        "nat-test" => exit(nat_test_cmd(rest)),
         "key" => exit(key_cmd(rest)),
         "update" => exit(update_cmd(rest)),
         "connect" | "share" | "view" | "record" => {
@@ -191,6 +195,7 @@ fn parse(mode: Mode, args: &[String], mut s: Settings) -> Result<Run, String> {
             "--region" => s.region = val(a)?,
             "--test-source" => s.test_source = true,
             "--no-audio" => s.audio = false,
+            "--upnp" => s.upnp = true,
             "--seconds" => r.seconds = Some(num(&val(a)?, a)?),
             "--out" => r.out = Some(val(a)?),
             "--gui-child" => r.gui_child = true,
@@ -286,6 +291,8 @@ fn run(r: Run) -> Result<(), String> {
         config::fingerprint(&s.key)
     );
 
+    // Opt-in: the router forwards the link's ports while we run (IPv4 only; IPv6 has no NAT).
+    let port_map = (s.upnp && peer_ip.is_ipv4()).then(|| nat::PortMap::open(s.port, link::PORT_SLOTS, r.bind));
     let link = Link::start(LinkCfg { peer_ip, base_port: s.port, bind: r.bind, key: s.key.clone() }, flags)
         .map_err(|e| format!("cannot open the network link: {e}"))?;
     let commands = r.gui_child.then(gui_commands);
@@ -320,6 +327,7 @@ fn run(r: Run) -> Result<(), String> {
         }
     });
     link.close();
+    drop(port_map);
     eprintln!("[archcast] stopped");
     if r.mode == Mode::Record && !recorded {
         return Err("nothing was recorded".into());
@@ -398,6 +406,22 @@ fn key_cmd(args: &[String]) -> Result<(), String> {
         }
         Some(x) => Err(format!("unknown: archcast key {x} (use new, set or show)")),
     }
+}
+
+fn nat_test_cmd(args: &[String]) -> Result<(), String> {
+    let mut port = Settings::load().port;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--port" => port = num(it.next().ok_or("--port needs a value")?, a)?,
+            "--gui-child" => proc::set_gui_child(),
+            x => return Err(format!("unknown option '{x}' (archcast nat-test [--port N])")),
+        }
+    }
+    if !(1024..=65000).contains(&port) {
+        return Err("--port must be 1024..65000".into());
+    }
+    nat::test(port)
 }
 
 fn update_cmd(args: &[String]) -> Result<(), String> {
@@ -535,6 +559,12 @@ mod tests {
     fn sound_is_on_unless_no_audio() {
         assert!(parse(Mode::Connect, &args(&["1.2.3.4"]), base()).unwrap().s.audio);
         assert!(!parse(Mode::Share, &args(&["1.2.3.4", "--no-audio"]), base()).unwrap().s.audio);
+    }
+
+    #[test]
+    fn upnp_is_opt_in() {
+        assert!(!parse(Mode::Connect, &args(&["1.2.3.4"]), base()).unwrap().s.upnp);
+        assert!(parse(Mode::Connect, &args(&["1.2.3.4", "--upnp"]), base()).unwrap().s.upnp);
     }
 
     #[test]

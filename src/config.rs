@@ -251,12 +251,18 @@ mod tests {
     }
 
     #[test]
-    fn derived_values_are_stable_and_independent() {
-        assert_eq!(fingerprint("abcdefghijk"), fingerprint(" abcdefghijk\n"));
-        assert_ne!(fingerprint("abcdefghijk"), fingerprint("abcdefghijl"));
-        assert_eq!(srt_passphrase("abcdefghijk").len(), 40);
-        assert!(!srt_passphrase("abcdefghijk").contains("abcdefghijk"));
-        assert_ne!(link_key("abcdefghijk"), hmac(b"abcdefghijk", &[b"archcast/v2/srt"]));
+    fn derived_values_are_normalized_and_independent() {
+        let key = new_key().unwrap();
+        let padded_key = format!(" {key}\n");
+        let other_key = new_key().unwrap();
+
+        assert_eq!(fingerprint(&key), fingerprint(&padded_key));
+        assert_ne!(link_key(&key), link_key(&other_key));
+
+        let passphrase = srt_passphrase(&key);
+        assert_eq!(passphrase.len(), 40);
+        assert!(!passphrase.contains(key.as_str()));
+        assert_ne!(&hex(&link_key(&key))[..40], passphrase.as_str());
     }
 
     #[test]

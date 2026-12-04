@@ -79,7 +79,8 @@ jobs:
     runs-on: windows-latest
     env:
       VERSION: ${{ needs.version.outputs.version }}
-      FFMPEG_URL: https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip
+      FFMPEG_URL: https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-03-12-48/ffmpeg-N-129473-g979c397ce7-win64-gpl-shared.zip
+      FFMPEG_SHA256: 3c665c2032a2b5820c628fbb40472df695a12b0c769b7f289f6f45a58e46e84a
     defaults:
       run:
         shell: pwsh
@@ -91,6 +92,8 @@ jobs:
         run: |
           $ProgressPreference = 'SilentlyContinue'
           Invoke-WebRequest $env:FFMPEG_URL -OutFile ff.zip
+          $actualHash = (Get-FileHash ff.zip -Algorithm SHA256).Hash
+          if ($actualHash -ine $env:FFMPEG_SHA256) { throw "ffmpeg ZIP SHA-256 mismatch: $actualHash" }
           Expand-Archive ff.zip -DestinationPath ffraw
           $bin = Get-ChildItem ffraw -Recurse -Directory -Filter bin | Select-Object -First 1
           New-Item -ItemType Directory ffbundle | Out-Null
@@ -363,7 +366,13 @@ jobs:
 
           **Arch Linux:** `sudo pacman -U archcast-*-x86_64.pkg.tar.zst` (pulls in ffmpeg and wf-recorder).
 
-          Both PCs need the same archcast version. Run `archcast` with no arguments for the GUI, or `archcast --help` for the command line (quick start: `archcast key new`, agree on one key, `archcast connect FRIEND_IP`). Uses the GPU video encoder when one works, otherwise the CPU. `SHA256SUMS.txt` lists the file checksums; `SHA256SUMS.txt.sig` is its Ed25519 signature.
+          Both PCs need the same archcast version. Before connecting, agree on one shared key:
+
+          1. Each person runs `archcast key new` and sends their key to the other over a private, end-to-end encrypted channel.
+          2. Choose one of those keys. The person who did not generate the chosen key runs `archcast key set` and enters it. Never send the key in public or unencrypted chat.
+          3. Both run `archcast key show` and compare the check codes; they must match. The check codes are safe to share.
+
+          Then start the GUI with `archcast` or connect from the command line with `archcast connect FRIEND_IP`. Uses the GPU video encoder when one works, otherwise the CPU. `SHA256SUMS.txt` lists the file checksums; `SHA256SUMS.txt.sig` is its Ed25519 signature.
           NOTES
           title="archcast $TAG"
           if gh release view "$TAG" >/dev/null 2>&1; then

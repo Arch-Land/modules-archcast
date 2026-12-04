@@ -2,14 +2,14 @@
 # Builds archcast from THIS git checkout (no download). From the repo root:
 #   cd packaging/arch && makepkg -si
 pkgname=archcast
-pkgver=0.1.0
+pkgver=0.3.0
 pkgrel=1
-pkgdesc="Direct P2P encrypted screen sharing between two people (closed alpha)"
+pkgdesc="Direct, encrypted peer-to-peer screen sharing between two people"
 arch=('x86_64')
 url="https://github.com/Arch-Land/modules-archcast"
 license=('LicenseRef-UNLICENSED')
 # GUI libraries are loaded at runtime (Wayland first, X11 fallback).
-depends=('ffmpeg' 'wf-recorder' 'gcc-libs' 'glibc' 'libglvnd' 'wayland' 'libxkbcommon' 'libxkbcommon-x11'
+depends=('ffmpeg' 'wf-recorder' 'curl' 'gcc-libs' 'glibc' 'libglvnd' 'wayland' 'libxkbcommon' 'libxkbcommon-x11'
          'libx11' 'libxcursor' 'libxi' 'libxrandr')
 
 makedepends=('cargo')
@@ -27,7 +27,17 @@ build() {
   cd "$(_root)"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR="$srcdir/target"
+  # keep build paths out of the binary
+  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir=/build --remap-path-prefix=$(_root)=/archcast"
   cargo build --frozen --release
+}
+
+check() {
+  cd "$(_root)"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR="$srcdir/target"
+  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir=/build --remap-path-prefix=$(_root)=/archcast"
+  cargo test --frozen --release
 }
 
 package() {

@@ -74,6 +74,8 @@ The key is saved in `~/.config/archcast/settings.txt` (owner-only file) or
 your friend's IP, tick **Share my screen** and/or **Watch friend's screen**, click **Connect**.
 Your friend does the same with your IP. The status turns green within about 5 to 30 seconds;
 the friend's screen opens in its own window. You can untick Share or Watch while connected.
+The window opens in a simple view; choose **Advanced view** for video quality, monitor, network,
+and diagnostic settings. Defaults work well for most connections.
 
 **Command line:** one command, with your friend's public IP (https://ifconfig.me shows yours):
 

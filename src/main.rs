@@ -7,6 +7,7 @@
 //! * `media`:  capture, hardware/CPU encoding, playback via ffmpeg/ffplay (+ wf-recorder)
 //! * `config`: settings shared with the GUI, the shared key and what is derived from it
 //! * `proc`:   external tools and child processes
+//! * `update`: signed in-place updates from the GitHub Releases
 //! * `gui`:    egui front-end; it runs this same program as `connect --gui-child`
 
 mod config;
@@ -14,6 +15,7 @@ mod gui;
 mod link;
 mod media;
 mod proc;
+mod update;
 
 use config::Settings;
 use link::{FLAG_SHARE, FLAG_VIEW, Link, LinkCfg};
@@ -43,6 +45,7 @@ USAGE:
   archcast key set [KEY]           save the key my friend sent me (asks if KEY is omitted)
   archcast key show                show the saved key and its check code
   archcast doctor                  check tools, GPU encoders, clock
+  archcast update [--check]        install the newest release in place (signature-checked)
   archcast --version
 
   IP = my friend's public IP (or LAN/Tailscale IP). Omitted: the last one used.
@@ -108,6 +111,7 @@ fn main() -> ExitCode {
     };
     #[cfg(windows)]
     proc::attach_parent_console();
+    update::cleanup_after_update();
     let rest = &args[1..];
     match cmd.as_str() {
         "-h" | "--help" | "help" => {
@@ -120,6 +124,7 @@ fn main() -> ExitCode {
         }
         "doctor" => exit(doctor()),
         "key" => exit(key_cmd(rest)),
+        "update" => exit(update_cmd(rest)),
         "connect" | "share" | "view" | "record" => {
             let mode = match cmd.as_str() {
                 "connect" => Mode::Connect,
@@ -384,6 +389,21 @@ fn key_cmd(args: &[String]) -> Result<(), String> {
         }
         Some(x) => Err(format!("unknown: archcast key {x} (use new, set or show)")),
     }
+}
+
+fn update_cmd(args: &[String]) -> Result<(), String> {
+    let mut o = update::UpdateOpts { check_only: false, from: None };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--check" => o.check_only = true,
+            // same checks, files from a local folder (offline/testing)
+            "--from" => o.from = Some(it.next().ok_or("--from needs a folder")?.into()),
+            "--gui-child" => proc::set_gui_child(),
+            x => return Err(format!("unknown option '{x}' (archcast update [--check])")),
+        }
+    }
+    update::run(o)
 }
 
 // ---------------------------------------------------------------------------------------------

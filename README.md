@@ -121,6 +121,51 @@ Defaults come from the settings file, which the window also edits. `archcast --h
 everything. `archcast doctor` (or **Check this PC** in the window) shows which tools and GPU
 encoders work.
 
+## Updating
+
+Click **Check for updates** in the window, or run:
+
+```bash
+archcast update
+```
+
+`archcast update --check` only tells you whether there is a newer version. Settings and the key
+are kept. Both PCs should update, since they need the same version.
+
+What happens, security first:
+
+- archcast downloads the release's checksum list and its signature from this repository's GitHub
+  Releases (HTTPS, with the operating system's own `curl`).
+- The signature must be valid for the **archcast release key**, whose public half is built into
+  archcast. Only the release workflow has the private half (a GitHub Actions secret). A release
+  that isn't signed with it, was altered, or is not newer than yours (no downgrades) is refused
+  before anything is installed.
+- It downloads only the file this installation needs and checks it against the signed list.
+- **MSI install:** runs the new MSI, which upgrades in place; Windows asks for admin once, for
+  the installer only. **Portable exe:** replaces itself next to the old exe, no admin.
+  **Arch package:** `sudo pacman -U` the verified package (sign it first if your pacman requires
+  signed local packages, see below). A source build is updated with `git pull` and a rebuild.
+
+Without `archcast update`, installing a newer MSI over the old one also upgrades in place.
+
+### Release signing key (maintainers, once)
+
+Generate the key on your own PC, never in CI or a shared machine:
+
+```bash
+openssl genpkey -algorithm ed25519 -out archcast-release-signing.pem
+```
+
+```bash
+openssl pkey -in archcast-release-signing.pem -pubout -outform DER | tail -c 32 | base64 > packaging/release-signing.pub
+```
+
+Commit `packaging/release-signing.pub`. Add the **content** of `archcast-release-signing.pem` as
+the repository secret `ARCHCAST_SIGNING_KEY` (Settings > Secrets and variables > Actions), then
+keep the `.pem` offline as a backup. With a public key committed, the release workflow refuses to
+publish without a valid signature. If the private key is ever lost or leaked, make a new one;
+copies built with the old key must then be updated by hand once.
+
 ## If it doesn't connect
 
 1. Did you both click Connect / run the command, each with the **other's** public IP?
@@ -247,4 +292,5 @@ version. Pull requests are built once, right before merging: add the `run-ci` la
   `start /wait archcast.exe ...` to wait for it.
 - The Windows builds ship ffmpeg (GPL, from BtbN/FFmpeg-Builds); its license is installed as
   `FFMPEG-LICENSE.txt`.
-- Protocol version 2: archcast 0.2 does not talk to 0.1.
+- Protocol version 2: archcast 0.2 and newer do not talk to 0.1.
+- `archcast update` needs this repository's releases to be public.

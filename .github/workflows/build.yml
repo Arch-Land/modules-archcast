@@ -327,26 +327,50 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           (cd dist && sha256sum archcast-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
+      # `archcast update` installs only releases whose SHA256SUMS.txt carries a valid Ed25519
+      # signature from this key (public half: packaging/release-signing.pub, built into the app).
+      - name: Sign the checksum list
+        env:
+          SIGNING_KEY: ${{ secrets.ARCHCAST_SIGNING_KEY }}
+        run: |
+          pub=$(tr -d ' \n' < packaging/release-signing.pub)
+          if [ -z "$pub" ]; then
+            echo "::warning::packaging/release-signing.pub is empty: release NOT signed (built-in updates are disabled in this version)"
+            exit 0
+          fi
+          [ -n "$SIGNING_KEY" ] || { echo "::error::secret ARCHCAST_SIGNING_KEY is missing: refusing to publish an unsigned release"; exit 1; }
+          umask 077
+          k=$(mktemp)
+          printf '%s\n' "$SIGNING_KEY" > "$k"
+          openssl pkeyutl -sign -rawin -inkey "$k" -in dist/SHA256SUMS.txt -out dist/SHA256SUMS.txt.sig
+          rm -f "$k"
+          # the signature must verify with the key built into archcast, or nobody could update
+          { printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00'; printf '%s' "$pub" | base64 -d; } > pub.der
+          openssl pkeyutl -verify -pubin -keyform DER -inkey pub.der -rawin \
+            -in dist/SHA256SUMS.txt -sigfile dist/SHA256SUMS.txt.sig
+
       - name: Publish
         env:
           TAG: ${{ steps.tag.outputs.tag }}
           TARGET: ${{ steps.src.outputs.sha }}
         run: |
           cat > notes.md <<'NOTES'
-          Release candidate: direct, encrypted P2P screen sharing between two people.
+          Direct, encrypted P2P screen sharing between two people.
+
+          **Already installed (0.3 or newer)?** Click **Check for updates** in the window, or run `archcast update`. It installs only releases signed with the archcast release key.
 
           **Windows:** `archcast-*-x64.msi` (installer: asks for admin once, adds Start menu + desktop shortcuts and a firewall exception) or `archcast-*-portable.exe` (no install, no admin, just run it). Everything is included (ffmpeg too); archcast itself always runs without admin rights.
 
           **Arch Linux:** `sudo pacman -U archcast-*-x86_64.pkg.tar.zst` (pulls in ffmpeg and wf-recorder).
 
-          Both PCs need the same archcast version. Run `archcast` with no arguments for the GUI, or `archcast --help` for the command line (quick start: `archcast key new`, agree on one key, `archcast connect FRIEND_IP`). Uses the GPU video encoder when one works, otherwise the CPU. `SHA256SUMS.txt` lists the file checksums.
+          Both PCs need the same archcast version. Run `archcast` with no arguments for the GUI, or `archcast --help` for the command line (quick start: `archcast key new`, agree on one key, `archcast connect FRIEND_IP`). Uses the GPU video encoder when one works, otherwise the CPU. `SHA256SUMS.txt` lists the file checksums; `SHA256SUMS.txt.sig` is its Ed25519 signature.
           NOTES
           title="archcast $TAG"
           if gh release view "$TAG" >/dev/null 2>&1; then
             # already made by hand in the UI (or a re-run): attach/replace files, fix title + notes
             gh release upload "$TAG" dist/* --clobber
-            gh release edit "$TAG" --title "$title" --notes-file notes.md --prerelease
+            gh release edit "$TAG" --title "$title" --notes-file notes.md --prerelease=false --latest
           else
-            gh release create "$TAG" dist/* --target "$TARGET" --title "$title" --prerelease --notes-file notes.md
+            gh release create "$TAG" dist/* --target "$TARGET" --title "$title" --latest --notes-file notes.md
           fi
           gh release view "$TAG" --json url,assets --jq '.url, (.assets[] | "  \(.name)  \(.size)")'

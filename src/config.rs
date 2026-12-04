@@ -38,6 +38,8 @@ pub struct Settings {
     pub latency_ms: u32,
     /// Share my computer's sound (what I hear) along with the screen.
     pub audio: bool,
+    /// Ask the router (UPnP) to forward the link's UDP ports while connected. Opt-in.
+    pub upnp: bool,
 }
 
 impl Default for Settings {
@@ -57,6 +59,7 @@ impl Default for Settings {
             test_source: false,
             latency_ms: 0,
             audio: true,
+            upnp: false,
         }
     }
 }
@@ -108,6 +111,7 @@ impl Settings {
                 "latency_ms" => s.latency_ms = v.parse().unwrap_or(s.latency_ms),
                 "settings_version" => version = v.parse().unwrap_or(1),
                 "audio" => s.audio = b,
+                "upnp" => s.upnp = b,
                 _ => {}
             }
         }
@@ -122,7 +126,7 @@ impl Settings {
         format!(
             "# archcast settings (contains your shared key: keep this file private)\n\
              settings_version=2\npeer={}\nkey={}\nport={}\nshare={}\nview={}\nfps={}\nbitrate_mbit={}\nmax_width={}\n\
-             monitor={}\nregion={}\nencoder={}\ntest_source={}\nlatency_ms={}\naudio={}\n",
+             monitor={}\nregion={}\nencoder={}\ntest_source={}\nlatency_ms={}\naudio={}\nupnp={}\n",
             self.peer.trim(),
             self.key.trim(),
             self.port,
@@ -136,7 +140,8 @@ impl Settings {
             self.encoder.trim(),
             b(self.test_source),
             self.latency_ms,
-            b(self.audio)
+            b(self.audio),
+            b(self.upnp)
         )
     }
 
@@ -272,6 +277,7 @@ mod tests {
             share: false,
             encoder: "nvenc".into(),
             audio: false,
+            upnp: true,
             ..Settings::default()
         };
         assert_eq!(Settings::parse(&s.to_text()), s);

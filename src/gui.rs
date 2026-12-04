@@ -172,6 +172,7 @@ struct App {
     show_key: bool,
     session: Option<Session>,
     doctor: Option<Session>,
+    nat_test: Option<Session>,
     updater: Option<Session>,
     log: Arc<Mutex<VecDeque<String>>>,
     error: Option<String>,
@@ -196,6 +197,7 @@ impl App {
             show_key: false,
             session: None,
             doctor: None,
+            nat_test: None,
             updater: None,
             log: Arc::new(Mutex::new(VecDeque::new())),
             error: None,
@@ -264,6 +266,9 @@ impl App {
         }
         if !s.audio {
             a.push("--no-audio".into());
+        }
+        if s.upnp {
+            a.push("--upnp".into());
         }
         match Session::start(a, s.key.trim(), self.log.clone(), ctx.clone()) {
             Ok(j) => self.session = Some(j),
@@ -547,6 +552,12 @@ impl App {
                     });
                     ui.end_row();
                 });
+                ui.checkbox(&mut self.s.upnp, "Open the ports on my router automatically (UPnP)").on_hover_text(
+                    "Only if connecting fails. While connected, asks your router to forward the UDP ports \
+                     above to this PC, so your friend can reach you even when their router is strict. Removed \
+                     when you disconnect. Does not help if your internet provider puts its own NAT in front of \
+                     your router: use 'Test my connection' to find out.",
+                );
                 ui.checkbox(&mut self.s.test_source, "Send a test pattern instead of my screen");
             });
         });
@@ -608,9 +619,23 @@ impl eframe::App for App {
                         let ctx = ui.ctx().clone();
                         self.doctor = Session::start(vec!["doctor".into()], "", self.log.clone(), ctx).ok();
                     }
-                    ui.weak("Clock (UTC):");
-                    ui.monospace(clock());
-                    ui.weak("must match your friend's within ~2 s");
+                    let nat_running = self.nat_test.as_mut().is_some_and(|j| j.poll().is_none());
+                    if ui.add_enabled(!nat_running, egui::Button::new("Test my connection"))
+                        .on_hover_text(
+                            "Finds out whether your router allows a direct connection (asks public STUN \
+                             servers which address they see; they only learn your public IP)",
+                        )
+                        .clicked()
+                    {
+                        let ctx = ui.ctx().clone();
+                        let args = vec!["nat-test".into(), "--port".into(), self.s.port.to_string()];
+                        self.nat_test = Session::start(args, "", self.log.clone(), ctx).ok();
+                    }
+                    ui.weak("World clock (UTC, not your local time):");
+                    ui.monospace(clock()).on_hover_text(
+                        "The same on every PC whatever its time zone. Your friend's window must show the same \
+                         time, within about 2 seconds; if not, turn on automatic time sync.",
+                    );
                 });
                 ui.horizontal(|ui| {
                     ui.hyperlink_to("Find my public IP", "https://ifconfig.me");

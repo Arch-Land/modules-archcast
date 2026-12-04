@@ -120,6 +120,7 @@ Windows `--monitor 1` picks the second monitor, or `--region 1920x1080+1920+0` a
 | `--test-source` | send a test pattern and a beep instead of the screen and sound (connectivity check; the white bar and the beep come together when in sync) |
 | `--no-audio` | don't send my computer's sound (`share`/`connect`; setting `audio=0`) |
 | `--no-share` / `--no-view` | `connect` with one direction off at the start |
+| `--upnp` | ask my router (UPnP) to forward UDP 7001-7008 to this PC while connected (opt-in; setting `upnp=1`, GUI: *Open the ports on my router automatically*) |
 
 Defaults come from the settings file, which the window also edits. `archcast --help` lists
 everything. `archcast doctor` (or **Check this PC** in the window) shows which tools and GPU
@@ -176,17 +177,35 @@ copies built with the old key must then be updated by hand once.
 2. **"different key"**: the check codes differ. Agree on one key again (see above).
 3. **"older archcast"**: install the same version on both PCs.
 4. Clocks must agree within about 2 seconds (normal internet time sync is fine). Compare the
-   clocks shown by `archcast doctor` or in the window.
-5. Some routers (mobile/CGNAT, "symmetric" NAT) can't be punched through. Without any relay:
-   - forward UDP ports `7001-7008` on **one** of the two routers to that PC, or
-   - both join the same Tailscale/ZeroTier network and use those IPs.
-6. Behind two routers (ISP modem plus your own router)? Try `ARCHCAST_PUNCH_TTL=4` on that side.
-7. Same port on both sides (`--port`, default 7001)?
+   clocks shown by `archcast doctor` or in the window (shown in UTC, the same in every time
+   zone). On Windows, `tools/windows/use-arch-ntp.bat` points the clock at the same NTP servers
+   as Arch Linux (it backs up the old settings; `restore-windows-ntp.bat` puts them back).
+5. **Run `archcast nat-test`** (or **Test my connection** in the window) on both PCs. It asks two
+   public STUN servers (Google, Cloudflare; they only learn your public IP) which address and
+   port they see, and tells you whether your router keeps ports (hole punching works), changes
+   them, or changes them per destination ("symmetric" NAT); whether your router is itself behind
+   your ISP's NAT (carrier-grade NAT, common on mobile and some home connections); whether UPnP
+   is available; and whether you have IPv6.
+6. Some routers can't be punched through. Without any relay, make **one** side reachable:
+   - **UPnP** (opt-in): `--upnp`, or *Open the ports on my router automatically (UPnP)* in the
+     advanced settings. While connected, the router forwards UDP `7001-7008` to this PC; the
+     forwards have a 15-minute lease, are renewed while archcast runs and removed when you
+     disconnect (if archcast is killed they expire by themselves). Useless behind carrier-grade
+     NAT (the test tells you).
+   - or forward UDP `7001-7008` to that PC by hand in the router's settings,
+   - or use **IPv6** if both of you have it: connect with each other's IPv6 address, no NAT at
+     all (only the firewalls: allow UDP `7001-7008`),
+   - or a VPN such as WireGuard/Tailscale/ZeroTier and those IPs (Tailscale and ZeroTier may fall
+     back to their own relay servers when they can't connect directly; the stream stays
+     end-to-end encrypted either way).
+7. Behind two routers (ISP modem plus your own router)? Try `ARCHCAST_PUNCH_TTL=4` on that side.
+8. Same port on both sides (`--port`, default 7001)?
 
 `ARCHCAST_DEBUG=1` prints the ffmpeg commands archcast runs. With `--test-source`,
 `ARCHCAST_TEST_CLOCK=1` stamps the sender's clock (ms) on the test pattern, to measure the delay
 by comparing with the viewer's clock; `ARCHCAST_TEST_IMPAIR=20:1` delays outgoing packets by
-20 ms and drops 1% (simulated bad connection).
+20 ms and drops 1% (simulated bad connection). `ARCHCAST_TEST_STUN=host:port,...` and
+`ARCHCAST_TEST_SSDP=host:port` point the connection test and UPnP at fake servers.
 
 ## Signed local packages (Arch)
 

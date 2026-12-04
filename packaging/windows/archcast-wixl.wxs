@@ -7,7 +7,7 @@
   <Product Id="*" Name="archcast" Manufacturer="Arch-Land" Version="$(var.Version)"
            UpgradeCode="1fc1be71-c5f1-46a5-b47b-9788a8100792" Language="1033">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine"
-             Description="archcast (closed alpha)" Manufacturer="Arch-Land" />
+             Description="archcast" Manufacturer="Arch-Land" />
     <MajorUpgrade DowngradeErrorMessage="A newer version of archcast is already installed." />
     <Media Id="1" Cabinet="archcast.cab" EmbedCab="yes" />
 
@@ -17,9 +17,9 @@
           <Component Id="MainExe" Guid="*" Win64="yes">
             <File Id="ArchcastExe" Name="archcast.exe" Source="$(var.ExePath)" KeyPath="yes">
               <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="archcast"
-                        Description="Direct P2P screen sharing (closed alpha)" WorkingDirectory="INSTALLFOLDER" />
+                        Description="Direct, encrypted screen sharing between two PCs" WorkingDirectory="INSTALLFOLDER" />
               <Shortcut Id="DesktopShortcut" Directory="DesktopFolder" Name="archcast"
-                        Description="Direct P2P screen sharing (closed alpha)" WorkingDirectory="INSTALLFOLDER" />
+                        Description="Direct, encrypted screen sharing between two PCs" WorkingDirectory="INSTALLFOLDER" />
             </File>
           </Component>
         </Directory>

@@ -16,9 +16,9 @@
         <Component Id="MainExe">
           <File Id="ArchcastExe" Source="$(ExePath)" KeyPath="yes">
             <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="archcast"
-                      Description="Direct P2P screen sharing (closed alpha)" WorkingDirectory="INSTALLFOLDER" />
+                      Description="Direct, encrypted screen sharing between two PCs" WorkingDirectory="INSTALLFOLDER" />
             <Shortcut Id="DesktopShortcut" Directory="DesktopFolder" Name="archcast"
-                      Description="Direct P2P screen sharing (closed alpha)" WorkingDirectory="INSTALLFOLDER" />
+                      Description="Direct, encrypted screen sharing between two PCs" WorkingDirectory="INSTALLFOLDER" />
           </File>
           <!-- archcast receives the peer's UDP packets: allow it so Windows never asks. -->
           <fw:FirewallException Id="ArchcastFirewall" Name="archcast (P2P screen sharing)"

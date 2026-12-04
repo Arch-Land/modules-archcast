@@ -1,0 +1,656 @@
+//! Capture, encoding (hardware when available) and playback, driven by the link state.
+//!
+//! * Share: when the friend wants to watch, start capture + encoder as an SRT listener on
+//!   127.0.0.1 (the link carries it to the friend). Stop when they stop watching.
+//! * Watch: when the friend is streaming, open ffplay (or ffmpeg for `record`) as the SRT caller.
+//!
+//! Encoder: the first one that works on this PC, tested with a few real frames:
+//!   Windows: NVIDIA NVENC, Intel Quick Sync, AMD AMF, then x264 (CPU)
+//!   Linux:   VAAPI (Intel/AMD), NVIDIA NVENC, then x264 (CPU)
+//! If a GPU encoder fails at runtime, the next stream falls back to the CPU automatically.
+//!
+//! Capture: Windows uses Desktop Duplication (`ddagrab`, GPU) when available, else `gdigrab`;
+//! Linux (wlroots/Hyprland) uses one long-lived `wf-recorder`, so Hyprland asks only once.
+
+use crate::link::{FLAG_SHARE, FLAG_STREAMING, FLAG_VIEW, Link};
+use crate::proc::{self, Graceful, Proc, event, hidden_cmd, nap, stopping, tool};
+use std::io::{self, Read, Write};
+use std::process::{ChildStdin, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug)]
+pub struct MediaOpts {
+    pub fps: u32,
+    /// ffmpeg bitrate, e.g. "4M"
+    pub bitrate: String,
+    pub max_width: u32,
+    /// Linux: wf-recorder output (DP-1). Windows: monitor number for ddagrab.
+    pub monitor: Option<String>,
+    /// Windows: WxH+X+Y on the virtual desktop (gdigrab).
+    pub region: Option<String>,
+    /// auto | cpu | nvenc | qsv | amf | vaapi
+    pub encoder: String,
+    pub test_source: bool,
+    pub latency_ms: u32,
+    /// Share: stop the whole program this many seconds after the first stream started.
+    pub seconds: Option<u64>,
+    /// Derived SRT passphrase (never the shared key itself).
+    pub srt_pass: String,
+    /// `record`: output file instead of a video window.
+    pub record_to: Option<String>,
+}
+
+fn s(v: &[&str]) -> Vec<String> {
+    v.iter().map(|x| x.to_string()).collect()
+}
+
+fn debug_cmd(prog: &str, args: &[String]) {
+    if std::env::var_os("ARCHCAST_DEBUG").is_some() {
+        eprintln!("[debug] {prog} {}", args.join(" "));
+    }
+}
+
+fn srt_params(m: &MediaOpts) -> String {
+    format!(
+        "transtype=live&latency={}&pbkeylen=32&enforced_encryption=1&passphrase={}",
+        m.latency_ms as u64 * 1000,
+        m.srt_pass
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// Encoders
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Enc {
+    Cpu,
+    Nvenc,
+    Qsv,
+    Amf,
+    Vaapi(String),
+}
+
+impl Enc {
+    pub fn codec(&self) -> &'static str {
+        match self {
+            Enc::Cpu => "libx264",
+            Enc::Nvenc => "h264_nvenc",
+            Enc::Qsv => "h264_qsv",
+            Enc::Amf => "h264_amf",
+            Enc::Vaapi(_) => "h264_vaapi",
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Enc::Cpu => "x264 (CPU)".into(),
+            Enc::Nvenc => "NVIDIA NVENC (GPU)".into(),
+            Enc::Qsv => "Intel Quick Sync (GPU)".into(),
+            Enc::Amf => "AMD AMF (GPU)".into(),
+            Enc::Vaapi(d) => format!("VAAPI {d} (GPU)"),
+        }
+    }
+
+    pub fn is_gpu(&self) -> bool {
+        *self != Enc::Cpu
+    }
+
+    fn pre_input(&self) -> Vec<String> {
+        match self {
+            Enc::Vaapi(dev) => vec!["-vaapi_device".into(), dev.clone()],
+            _ => vec![],
+        }
+    }
+
+    /// Output-side encoder args. `pre_filter` runs first (e.g. "hwdownload,format=bgra,").
+    fn args(&self, m: &MediaOpts, pre_filter: &str) -> Vec<String> {
+        let w = m.max_width.max(320);
+        let scale = format!("{pre_filter}scale='trunc(min({w},iw)/2)*2':-2");
+        let b = m.bitrate.clone();
+        let gop = (m.fps * 2).to_string();
+        let mut a: Vec<String> = vec!["-vf".into()];
+        match self {
+            Enc::Cpu => {
+                a.push(format!("{scale},format=yuv420p"));
+                a.extend(s(&["-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-crf", "23"]));
+                a.extend(["-maxrate".into(), b.clone(), "-bufsize".into(), b]);
+            }
+            Enc::Nvenc => {
+                a.push(format!("{scale},format=nv12"));
+                a.extend(s(&["-c:v", "h264_nvenc", "-preset", "p4", "-tune", "ll", "-zerolatency", "1", "-rc", "cbr"]));
+                a.extend(["-b:v".into(), b.clone(), "-maxrate".into(), b.clone(), "-bufsize".into(), b]);
+            }
+            Enc::Qsv => {
+                a.push(format!("{scale},format=nv12"));
+                a.extend(s(&["-c:v", "h264_qsv", "-preset", "veryfast", "-async_depth", "1"]));
+                a.extend(["-b:v".into(), b.clone(), "-maxrate".into(), b.clone(), "-bufsize".into(), b]);
+            }
+            Enc::Amf => {
+                a.push(format!("{scale},format=nv12"));
+                a.extend(s(&["-c:v", "h264_amf", "-usage", "ultralowlatency", "-quality", "speed", "-rc", "cbr"]));
+                a.extend(["-b:v".into(), b.clone(), "-maxrate".into(), b.clone(), "-bufsize".into(), b]);
+            }
+            Enc::Vaapi(_) => {
+                a.push(format!("{scale},format=nv12,hwupload"));
+                a.extend(s(&["-c:v", "h264_vaapi", "-rc_mode", "CBR"]));
+                a.extend(["-b:v".into(), b.clone(), "-maxrate".into(), b.clone(), "-bufsize".into(), b]);
+            }
+        }
+        a.extend(["-g".into(), gop, "-bf".into(), "0".into()]);
+        a
+    }
+
+    /// wf-recorder options for this encoder (it encodes itself; same libav as ffmpeg).
+    fn wf_args(&self, m: &MediaOpts) -> Vec<String> {
+        let b = &m.bitrate;
+        let p = |kv: String| ["-p".to_string(), kv];
+        let mut a = vec!["-c".to_string(), self.codec().to_string()];
+        match self {
+            Enc::Cpu => {
+                let w = m.max_width.max(320);
+                a.extend(["-x".into(), "yuv420p".into()]);
+                a.extend(["-F".into(), format!("scale='trunc(min({w},iw)/2)*2':-2")]);
+                for kv in ["preset=veryfast", "tune=zerolatency", "crf=23"] {
+                    a.extend(p(kv.into()));
+                }
+                a.extend(p(format!("maxrate={b}")));
+                a.extend(p(format!("bufsize={b}")));
+            }
+            Enc::Nvenc => {
+                a.extend(["-x".into(), "yuv420p".into()]);
+                for kv in ["preset=p4", "tune=ll", "zerolatency=1", "rc=cbr"] {
+                    a.extend(p(kv.into()));
+                }
+                a.extend(p(format!("b={b}")));
+                a.extend(p(format!("maxrate={b}")));
+                a.extend(p(format!("bufsize={b}")));
+            }
+            Enc::Vaapi(dev) => {
+                a.extend(["-d".into(), dev.clone()]);
+                a.extend(p("rc_mode=CBR".into()));
+                a.extend(p(format!("b={b}")));
+                a.extend(p(format!("maxrate={b}")));
+                a.extend(p(format!("bufsize={b}")));
+            }
+            Enc::Qsv | Enc::Amf => {}
+        }
+        a.extend(p(format!("g={}", m.fps * 2)));
+        a.extend(p("bf=0".into()));
+        a
+    }
+}
+
+fn render_nodes() -> Vec<String> {
+    (128..136)
+        .map(|n| format!("/dev/dri/renderD{n}"))
+        .filter(|p| std::path::Path::new(p).exists())
+        .collect()
+}
+
+/// Encoders to try, best first. An explicit choice still falls back to the CPU.
+pub fn candidates(pref: &str) -> Vec<Enc> {
+    let vaapi = || render_nodes().into_iter().map(Enc::Vaapi).collect::<Vec<_>>();
+    let mut v = match pref.trim().to_ascii_lowercase().as_str() {
+        "cpu" | "x264" | "libx264" => vec![],
+        "nvenc" | "nvidia" => vec![Enc::Nvenc],
+        "qsv" | "intel" => vec![Enc::Qsv],
+        "amf" | "amd" => vec![Enc::Amf],
+        "vaapi" => vaapi(),
+        _ if cfg!(windows) => vec![Enc::Nvenc, Enc::Qsv, Enc::Amf],
+        _ => {
+            let mut v = vaapi();
+            v.push(Enc::Nvenc);
+            v
+        }
+    };
+    v.push(Enc::Cpu);
+    v
+}
+
+/// Encodes a few frames from `input` to check that an encoder really works here.
+fn probe(enc: &Enc, m: &MediaOpts, input: &[String], pre_filter: &str) -> bool {
+    let mut a = s(&["-hide_banner", "-loglevel", "error"]);
+    a.extend(enc.pre_input());
+    a.extend(input.iter().cloned());
+    a.extend(s(&["-frames:v", "5"]));
+    a.extend(enc.args(m, pre_filter));
+    a.extend(s(&["-f", "null", "-"]));
+    debug_cmd("ffmpeg", &a);
+    proc::run_capture("ffmpeg", &a, Duration::from_secs(20)).is_some_and(|(ok, _)| ok)
+}
+
+fn lavfi_probe_input() -> Vec<String> {
+    s(&["-f", "lavfi", "-i", "color=c=gray:s=1280x720:r=30"])
+}
+
+/// Picks the first working encoder for this capture (tests the real pipeline on Windows).
+pub fn pick_encoder(m: &MediaOpts, cap: &Capture) -> Enc {
+    let (input, pre) = match cap {
+        Capture::Wayland => (lavfi_probe_input(), String::new()),
+        c => {
+            let (mut i, p) = c.input(m);
+            i.retain(|x| x != "-re");
+            (i, p)
+        }
+    };
+    for enc in candidates(&m.encoder) {
+        if enc == Enc::Cpu || probe(&enc, m, &input, &pre) {
+            return enc;
+        }
+        eprintln!("[share] {} not available here", enc.label());
+    }
+    Enc::Cpu
+}
+
+/// `doctor`: which encoders work on this PC.
+pub fn encoder_report(m: &MediaOpts) -> Vec<(Enc, bool)> {
+    candidates("auto")
+        .into_iter()
+        .map(|e| {
+            let ok = e == Enc::Cpu || probe(&e, m, &lavfi_probe_input(), "");
+            (e, ok)
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Capture
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Capture {
+    Test,
+    /// Windows GDI (CPU copy), optionally a region of the virtual desktop.
+    Gdi(Option<(String, String, String)>),
+    /// Windows Desktop Duplication (GPU), monitor index.
+    Dda(u32),
+    /// Linux wlroots via wf-recorder.
+    Wayland,
+}
+
+impl Capture {
+    pub fn label(&self) -> String {
+        match self {
+            Capture::Test => "test pattern".into(),
+            Capture::Gdi(None) => "whole desktop (GDI)".into(),
+            Capture::Gdi(Some((sz, x, y))) => format!("region {sz}+{x}+{y} (GDI)"),
+            Capture::Dda(i) => format!("monitor {i} (Desktop Duplication, GPU)"),
+            Capture::Wayland => "Wayland screen (wf-recorder)".into(),
+        }
+    }
+
+    /// ffmpeg input args + filter prefix needed before scaling.
+    fn input(&self, m: &MediaOpts) -> (Vec<String>, String) {
+        let fps = m.fps.to_string();
+        match self {
+            Capture::Test => {
+                (s(&["-re", "-f", "lavfi", "-i", &format!("testsrc2=size=1280x720:rate={fps}")]), String::new())
+            }
+            Capture::Gdi(region) => {
+                let mut a = s(&["-f", "gdigrab", "-draw_mouse", "1", "-framerate", &fps]);
+                if let Some((size, x, y)) = region {
+                    a.extend(["-offset_x".into(), x.clone(), "-offset_y".into(), y.clone(), "-video_size".into(), size.clone()]);
+                }
+                a.extend(s(&["-i", "desktop"]));
+                (a, String::new())
+            }
+            Capture::Dda(i) => (
+                s(&["-f", "lavfi", "-i", &format!("ddagrab=output_idx={i}:framerate={fps}:draw_mouse=1")]),
+                "hwdownload,format=bgra,".into(),
+            ),
+            Capture::Wayland => (vec![], String::new()),
+        }
+    }
+}
+
+/// "1920x1080+1920+0" -> ("1920x1080", "1920", "0"). Offsets may be negative ("+-1920").
+pub fn parse_region(r: &str) -> Option<(String, String, String)> {
+    let mut parts = r.trim().splitn(3, '+');
+    let size = parts.next()?;
+    let x: i64 = parts.next()?.parse().ok()?;
+    let y: i64 = parts.next()?.parse().ok()?;
+    let (w, h) = size.split_once('x')?;
+    if w.parse::<u32>().ok()? == 0 || h.parse::<u32>().ok()? == 0 {
+        return None;
+    }
+    Some((size.to_string(), x.to_string(), y.to_string()))
+}
+
+pub fn pick_capture(m: &MediaOpts) -> Capture {
+    if m.test_source {
+        return Capture::Test;
+    }
+    if !cfg!(windows) {
+        return Capture::Wayland;
+    }
+    if let Some(r) = &m.region {
+        if let Some(reg) = parse_region(r) {
+            return Capture::Gdi(Some(reg));
+        }
+        eprintln!("[share] ignoring region '{r}' (expected e.g. 1920x1080+0+0)");
+    }
+    let idx = m.monitor.as_deref().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
+    let probe = s(&["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                    &format!("ddagrab=output_idx={idx}:framerate=5"),
+                    "-frames:v", "2", "-vf", "hwdownload,format=bgra", "-f", "null", "-"]);
+    if proc::run_capture("ffmpeg", &probe, Duration::from_secs(15)).is_some_and(|(ok, _)| ok) {
+        Capture::Dda(idx)
+    } else {
+        eprintln!("[share] GPU screen capture (Desktop Duplication) unavailable, using GDI capture");
+        Capture::Gdi(None)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Share
+// ---------------------------------------------------------------------------------------------
+
+/// Long-lived wf-recorder whose MPEG-TS output is relayed into the current per-viewer ffmpeg.
+struct Wayland {
+    rec: Proc,
+    sink: Arc<Mutex<Option<ChildStdin>>>,
+    enc: Enc,
+}
+
+impl Wayland {
+    fn start(m: &MediaOpts, enc: &Enc) -> io::Result<Wayland> {
+        let mut a = s(&["-y", "-D", "-r", &m.fps.to_string()]);
+        if let Some(out) = m.monitor.as_deref().filter(|o| !o.trim().is_empty()) {
+            a.extend(["-o".into(), out.trim().to_string()]);
+        }
+        a.extend(enc.wf_args(m));
+        a.extend(s(&["-m", "mpegts", "-f", "/dev/stdout"]));
+        debug_cmd("wf-recorder", &a);
+        eprintln!("[share] Hyprland asks ONCE for screen capture: choose 'Allow until the app exits'.");
+        let mut rec = Proc::spawn(hidden_cmd(tool("wf-recorder"))
+                .args(&a)
+                .stdin(Stdio::null()) // never block on its interactive output picker
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit()),
+            Graceful::Interrupt,
+        )?;
+        let mut out = rec.child_mut().stdout.take().expect("piped stdout");
+        let sink: Arc<Mutex<Option<ChildStdin>>> = Arc::new(Mutex::new(None));
+        let sink2 = sink.clone();
+        thread::spawn(move || {
+            let mut buf = vec![0u8; 64 * 1024];
+            while let Ok(n) = out.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let mut g = sink2.lock().unwrap();
+                if let Some(w) = g.as_mut()
+                    && w.write_all(&buf[..n]).is_err() {
+                        *g = None; // that ffmpeg ended; keep capturing for the next one
+                    }
+            }
+        });
+        Ok(Wayland { rec, sink, enc: enc.clone() })
+    }
+}
+
+fn share_url(link: &Link, m: &MediaOpts) -> String {
+    format!("srt://127.0.0.1:{}?mode=listener&{}", link.share_port, srt_params(m))
+}
+
+fn spawn_stream(link: &Link, m: &MediaOpts, cap: &Capture, enc: &Enc, wl: &mut Option<Wayland>) -> io::Result<Proc> {
+    let out = s(&["-f", "mpegts", "-flush_packets", "1"]);
+    let url = share_url(link, m);
+    if *cap == Capture::Wayland {
+        if wl.as_mut().is_some_and(|w| w.rec.try_wait().is_some() || w.enc != *enc) {
+            *wl = None;
+        }
+        if wl.is_none() {
+            *wl = Some(Wayland::start(m, enc)?);
+        }
+        let w = wl.as_ref().expect("just started");
+        let mut a = s(&["-hide_banner", "-loglevel", "warning", "-stats", "-stats_period", "2",
+                        "-fflags", "nobuffer", "-f", "mpegts", "-i", "-", "-c", "copy"]);
+        a.extend(out);
+        a.push(url);
+        debug_cmd("ffmpeg", &a);
+        let mut p = Proc::spawn(hidden_cmd(tool("ffmpeg")).args(&a).stdin(Stdio::piped()), Graceful::Kill)?;
+        *w.sink.lock().unwrap() = p.child_mut().stdin.take();
+        return Ok(p);
+    }
+    let (input, pre) = cap.input(m);
+    let mut a = s(&["-hide_banner", "-loglevel", "warning", "-stats", "-stats_period", "2"]);
+    a.extend(enc.pre_input());
+    a.extend(input);
+    a.extend(enc.args(m, &pre));
+    a.extend(out);
+    a.push(url);
+    debug_cmd("ffmpeg", &a);
+    Proc::spawn(hidden_cmd(tool("ffmpeg")).args(&a), Graceful::QuitKey)
+}
+
+/// Runs until stop: streams whenever I share and the friend watches.
+pub fn share_loop(link: &Link, m: &MediaOpts) {
+    let mut setup: Option<(Capture, Enc)> = None;
+    let mut wl: Option<Wayland> = None;
+    let mut deadline: Option<Instant> = None;
+    let mut last_state = "";
+    let mut state = |s: &'static str| {
+        if s != last_state {
+            event("share", s);
+            last_state = s;
+        }
+    };
+    loop {
+        if stopping() {
+            break;
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            eprintln!("[share] --seconds reached");
+            proc::request_stop();
+            break;
+        }
+        let sharing = link.flags() & FLAG_SHARE != 0;
+        if !(sharing && link.peer().has(FLAG_VIEW)) {
+            if !sharing && wl.is_some() {
+                wl = None; // sharing turned off: release the screen capture
+            }
+            state(if sharing { "waiting" } else { "off" });
+            link.wait_change(Duration::from_millis(500));
+            continue;
+        }
+        let (cap, enc) = setup.get_or_insert_with(|| {
+            eprintln!("[share] preparing capture and encoder...");
+            let cap = pick_capture(m);
+            let enc = pick_encoder(m, &cap);
+            eprintln!("[share] capture: {}; encoder: {}", cap.label(), enc.label());
+            event("encoder", &enc.label());
+            (cap, enc)
+        });
+        let mut p = match spawn_stream(link, m, cap, enc, &mut wl) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("[share] cannot start capture: {e}{}", missing_hint(&e));
+                state("error");
+                if nap(Duration::from_secs(5)) {
+                    break;
+                }
+                continue;
+            }
+        };
+        eprintln!("[share] friend is watching: sending your screen");
+        state("streaming");
+        link.set_flag(FLAG_STREAMING, true);
+        if deadline.is_none() {
+            deadline = m.seconds.map(|s| Instant::now() + Duration::from_secs(s));
+        }
+        let exit = loop {
+            if let Some(st) = p.try_wait() {
+                break Some(st);
+            }
+            if wl.as_mut().is_some_and(|w| w.rec.try_wait().is_some()) {
+                break None; // wf-recorder died: handled below
+            }
+            let want = link.flags() & FLAG_SHARE != 0 && link.peer().has(FLAG_VIEW);
+            if stopping() || !want || deadline.is_some_and(|d| Instant::now() >= d) {
+                break None;
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        let ran = p.started.elapsed();
+        p.stop();
+        link.set_flag(FLAG_STREAMING, false);
+        let rec_died = wl.as_mut().and_then(|w| w.rec.try_wait());
+        if let Some(st) = rec_died {
+            eprintln!("[share] wf-recorder exited ({st}). Denied the screen capture prompt, or wrong monitor name?");
+            wl = None;
+        }
+        let failed = exit.is_some_and(|st| !st.success()) || rec_died.is_some();
+        if failed && ran < Duration::from_secs(8) && enc.is_gpu() {
+            eprintln!("[share] {} failed; switching to CPU encoding", enc.label());
+            *enc = Enc::Cpu;
+            event("encoder", &enc.label());
+        }
+        if let Some(st) = exit
+            && !stopping() {
+                eprintln!("[share] stream ended ({st}); restarting it when the friend watches again");
+            }
+        if nap(Duration::from_secs(1)) {
+            break;
+        }
+    }
+    link.set_flag(FLAG_STREAMING, false);
+    event("share", "off");
+}
+
+fn missing_hint(e: &io::Error) -> &'static str {
+    if e.kind() != io::ErrorKind::NotFound {
+        ""
+    } else if cfg!(windows) {
+        " (ffmpeg not found: reinstall archcast or run `archcast doctor`)"
+    } else {
+        " (not installed? sudo pacman -S --needed ffmpeg wf-recorder)"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Watch / record
+// ---------------------------------------------------------------------------------------------
+
+fn spawn_viewer(link: &Link, m: &MediaOpts) -> io::Result<Proc> {
+    let url = format!("srt://127.0.0.1:{}?mode=caller&connect_timeout=4000&{}", link.view_port, srt_params(m));
+    if let Some(out) = &m.record_to {
+        let mut a = s(&["-hide_banner", "-loglevel", "warning", "-stats", "-stats_period", "2", "-y", "-f", "mpegts", "-i"]);
+        a.push(url);
+        a.extend(s(&["-c", "copy", out]));
+        debug_cmd("ffmpeg", &a);
+        return Proc::spawn(hidden_cmd(tool("ffmpeg")).args(&a), Graceful::QuitKey);
+    }
+    let mut a = s(&["-hide_banner", "-loglevel", "warning", "-nostats", "-window_title", "archcast: friend's screen",
+                    "-fflags", "nobuffer", "-flags", "low_delay", "-framedrop", "-autoexit", "-f", "mpegts", "-i"]);
+    a.push(url);
+    debug_cmd("ffplay", &a);
+    Proc::spawn(hidden_cmd(tool("ffplay")).args(&a).stdin(Stdio::null()), Graceful::Kill)
+}
+
+/// Runs until stop: shows (or records) the friend's screen whenever they stream.
+/// Returns true for `record` when a recording was completed.
+pub fn view_loop(link: &Link, m: &MediaOpts) -> bool {
+    let what = if m.record_to.is_some() { "record" } else { "view" };
+    let mut last_state = "";
+    let mut state = |s: &'static str| {
+        if s != last_state {
+            event("view", s);
+            last_state = s;
+        }
+    };
+    let mut recorded = false;
+    loop {
+        if stopping() {
+            break;
+        }
+        let watching = link.flags() & FLAG_VIEW != 0;
+        if !(watching && link.peer().has(FLAG_STREAMING)) {
+            state(if watching { "waiting" } else { "off" });
+            link.wait_change(Duration::from_millis(500));
+            continue;
+        }
+        let mut p = match spawn_viewer(link, m) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("[{what}] cannot start: {e}{}", missing_hint(&e));
+                state("error");
+                if nap(Duration::from_secs(5)) {
+                    break;
+                }
+                continue;
+            }
+        };
+        match &m.record_to {
+            Some(f) => eprintln!("[record] recording the friend's screen to {f}"),
+            None => eprintln!("[view] opening the friend's screen"),
+        }
+        state("playing");
+        let exit = loop {
+            if let Some(st) = p.try_wait() {
+                break Some(st);
+            }
+            let want = link.flags() & FLAG_VIEW != 0 && link.peer().has(FLAG_STREAMING);
+            if stopping() || !want {
+                break None;
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        let ran = p.started.elapsed();
+        p.stop();
+        if m.record_to.is_some() {
+            if ran > Duration::from_secs(3) {
+                recorded = true;
+                eprintln!("[record] stream ended; recording saved");
+                break;
+            }
+            if nap(Duration::from_secs(1)) {
+                break;
+            }
+            continue;
+        }
+        let Some(st) = exit else { continue }; // we closed it (stream stopped / stop requested)
+        if !st.success() && ran < Duration::from_secs(8) {
+            eprintln!("[view] could not connect to the friend's stream yet; retrying");
+            if nap(Duration::from_secs(1)) {
+                break;
+            }
+            continue;
+        }
+        // ffplay ended by itself: either the stream ended or the user closed the window.
+        if nap(Duration::from_millis(1500)) {
+            break;
+        }
+        if link.peer().has(FLAG_STREAMING) {
+            eprintln!("[view] video window closed: stopped watching");
+            link.set_flag(FLAG_VIEW, false);
+            state("closed");
+        }
+    }
+    event("view", "off");
+    recorded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regions() {
+        assert_eq!(parse_region("1920x1080+1920+0"), Some(("1920x1080".into(), "1920".into(), "0".into())));
+        assert_eq!(parse_region("1280x720+-1280+0").map(|r| r.1), Some("-1280".into()));
+        assert_eq!(parse_region("0x1080+0+0"), None);
+        assert_eq!(parse_region("1920x1080"), None);
+    }
+
+    #[test]
+    fn candidates_always_end_with_cpu() {
+        for p in ["auto", "cpu", "nvenc", "qsv", "amf", "vaapi", "bogus"] {
+            assert_eq!(candidates(p).last(), Some(&Enc::Cpu), "{p}");
+        }
+        assert_eq!(candidates("cpu"), vec![Enc::Cpu]);
+    }
+}

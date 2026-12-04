@@ -1,188 +1,250 @@
-# archcast prototype (closed alpha, two testers only)
+# archcast
 
-Quick-and-dirty screen sharing between two people. Not for distribution.
+Direct, encrypted screen sharing between **two** PCs: Windows and/or Arch Linux (Hyprland and
+other wlroots compositors). One program does both, with a small window or from the command line.
 
-- **Share:** Windows (ffmpeg `gdigrab`) or Arch/Hyprland (`wf-recorder`)
-- **Watch:** `ffplay` window on either OS (or `record` to a file)
-- **Two-way:** run `share` and `view` at the same time on different ports
-- **Direct P2P:** no servers, no relays. The tool punches through both home NATs itself
-  (UDP, clock-synced port hopping on ports `N..N+7`), then ffmpeg ↔ ffplay talk **SRT**
-  directly to each other
-- **Only you two:** the stream is AES-256 encrypted with a shared passphrase. A wrong
-  passphrase means the connection is refused. Packets from any IP other than `--peer`
-  are dropped
-
-One program for both OSes: a small GUI (egui) or the command line. Video is handled by external
-`ffmpeg`/`ffplay` (and `wf-recorder` to share from Linux); the only Rust dependency is the GUI.
+- **Direct P2P:** no servers, no relays, no accounts. archcast punches through both home routers
+  itself, and the video goes straight from one PC to the other.
+- **Only you two:** you share one secret key. The connection only opens after the other side
+  proves it has that key, and the video is AES-256 encrypted with a value derived from it.
+  Packets from any other IP are dropped.
+- **Two-way:** both of you can share and watch at the same time over the same connection.
+- **Uses the GPU when it can:** it tests the NVIDIA, Intel and AMD video encoders (NVENC, Quick
+  Sync, AMF on Windows; VAAPI, NVENC on Linux) and uses the first one that works, otherwise the
+  CPU (x264). On Windows it also captures through the GPU (Desktop Duplication).
+- **Least privilege:** archcast never asks for admin rights. Only the Windows MSI installer asks,
+  once, to install into Program Files and add a firewall exception.
 
 ## Install
 
-Get the files from the latest **GitHub Release** of this repo.
+Get the files from the latest **GitHub Release**. Both PCs need the **same archcast version**.
 
-**Windows** (everything included, ffmpeg too; nothing else to install)
+**Windows:** everything is included (ffmpeg too); nothing else to install.
 
 - `archcast-X.Y.Z-x64.msi`: installer. Asks for admin **once, to install only**: it puts the
   files in Program Files and adds a Windows Firewall exception, so Windows never shows a
-  firewall prompt later. Adds Start menu + desktop shortcuts; uninstall from Settings > Apps.
-- `archcast-X.Y.Z-portable.exe`: no install and no admin at all; just run it. The first start
-  unpacks the bundled ffmpeg to `%LOCALAPPDATA%\archcast` (a few seconds, once). Windows may
-  show its firewall prompt the first time; allowing it is optional (archcast works without the
-  rule on most networks because it always sends first).
-- archcast itself **always runs as a normal user** (the exe declares `asInvoker`, it never asks
-  for elevation) and is a regular Windows GUI app: no console windows pop up, ffmpeg runs
-  hidden in the background; you only see archcast's window and the video window.
+  firewall prompt later. Adds Start menu and desktop shortcuts; uninstall from Settings > Apps.
+- `archcast-X.Y.Z-portable.exe`: no install and no admin; just run it. The first start unpacks the
+  bundled ffmpeg to `%LOCALAPPDATA%\archcast` (a few seconds, once). Windows may show its
+  firewall prompt the first time; allowing it is optional.
+- archcast is a normal Windows app: no console windows pop up (ffmpeg runs hidden); you only see
+  archcast's window and the video window.
 
-**Arch Linux**
-
-Prebuilt package from the release:
+**Arch Linux:** prebuilt package from the release, or build it from your clone:
 
 ```bash
 sudo pacman -U archcast-X.Y.Z-1-x86_64.pkg.tar.zst
 ```
 
-Or build + install from your clone (pacman tracks it, `sudo pacman -R archcast` removes it):
-
 ```bash
 cd packaging/arch && makepkg -si
 ```
 
-Both pull in everything needed (ffmpeg, wf-recorder for sharing on Hyprland/Sway).
+Both pull in what is needed (ffmpeg, wf-recorder). `sudo pacman -R archcast` removes it.
+If your pacman requires signed local packages, see [Signed local packages](#signed-local-packages-arch).
 
-Or just run from the clone without installing: `cargo run --release` (GUI) or
-`cargo run --release -- view --peer IP` (CLI).
+## First time: agree on a shared key
 
-## Use the GUI
+Do this once. In the window it's the **New key** button and the key field; on the command line:
 
-Start `archcast` (Start menu / app launcher, or `archcast` in a terminal with no arguments).
+1. Each of you makes a key and sends it to the other privately (an end-to-end encrypted chat):
 
-1. **Friend's IP**: their public IP (https://ifconfig.me) or Tailscale IP.
-2. **Shared key**: click *Generate* on one PC, send it privately, paste it on the other.
-3. **Role**: one of you picks **A**, the other **B** (this pairs the ports for two-way).
-4. **Start sharing** and/or **Start watching**. The status turns green
-   (*connected (direct P2P, encrypted)*) within ~5–30 s; the video opens in its own window.
+   ```bash
+   archcast key new
+   ```
 
-Settings (including the key) are saved in `%APPDATA%\archcast\settings.txt` /
-`~/.config/archcast/settings.txt`. Both PCs' clocks must agree within ~2 s; the GUI shows yours.
+2. Agree on **one** of the two keys. Whoever uses the other person's key saves it:
 
-## Use the command line
+   ```bash
+   archcast key set
+   ```
 
-Same program with arguments (`archcast --help`). Role A = shares on 7001 and watches on 7101,
-role B the other way round.
+3. Both compare the **check code**. It is safe to read out loud; it must be the same on both PCs:
 
-**Windows shares, Arch watches:**
+   ```bash
+   archcast key show
+   ```
 
-```bat
-set ARCHCAST_KEY=the-shared-secret
-archcast.exe share --peer ARCH.PUBLIC.IP --port 7001
+The key is saved in `~/.config/archcast/settings.txt` (owner-only file) or
+`%APPDATA%\archcast\settings.txt`. To change keys later, repeat these steps.
+
+## Connect
+
+**Window:** start `archcast` (Start menu / app launcher, or `archcast` with no arguments). Enter
+your friend's IP, tick **Share my screen** and/or **Watch friend's screen**, click **Connect**.
+Your friend does the same with your IP. The status turns green within about 5 to 30 seconds;
+the friend's screen opens in its own window. You can untick Share or Watch while connected.
+
+**Command line:** one command, with your friend's public IP (https://ifconfig.me shows yours):
+
+```bash
+archcast connect FRIEND_IP
+```
+
+That shares your screen and shows theirs. Your friend runs the same with your IP. Next time
+`archcast connect` alone reuses the last IP. Ctrl+C disconnects (your friend sees it at once).
+
+Only one direction:
+
+```bash
+archcast share FRIEND_IP
 ```
 
 ```bash
-ARCHCAST_KEY='the-shared-secret' archcast view --peer WINDOWS.PUBLIC.IP --port 7001
+archcast view FRIEND_IP
 ```
-
-**Arch shares, Windows watches** (at the same time as above = two-way):
 
 ```bash
-ARCHCAST_KEY='the-shared-secret' archcast share --peer WINDOWS.PUBLIC.IP --port 7101 --output DP-1
+archcast record FRIEND_IP --out their-screen.mkv
 ```
 
-```bat
-archcast.exe view --peer ARCH.PUBLIC.IP --port 7101
-```
+Your screen is only captured while your friend is watching. Closing the video window stops
+watching.
 
-Hyprland asks once for screencopy: choose **Allow until the app exits**. `--output` is the
-monitor name from `hyprctl monitors` (needed with more than one monitor).
-`packaging/windows/share.bat` / `view.bat` are double-click wrappers for the CLI.
+On Hyprland the first share asks once for screen capture: choose **Allow until the app exits**.
+With several monitors, pick one with `--monitor DP-1` (names from `hyprctl monitors`). On
+Windows `--monitor 1` picks the second monitor, or `--region 1920x1080+1920+0` a rectangle.
 
-Useful options:
+### Options
 
 | option | meaning |
 |---|---|
-| `--region 1920x1080+1920+0` | Windows: share only one monitor (size + offset) |
+| `--encoder auto\|cpu\|nvenc\|qsv\|amf\|vaapi` | video encoder (default `auto`: the GPU if it works) |
 | `--fps 30` / `--bitrate 4M` / `--max-width 1920` | quality vs. upload bandwidth |
-| `--latency 300` | ms of buffer for retransmits; raise on bad connections |
+| `--monitor M` / `--region WxH+X+Y` | which screen to share (see above) |
+| `--latency 300` | ms of buffer for retransmissions; raise on bad connections |
+| `--port 7001` | base UDP port, same on both PCs (uses 7001-7008) |
 | `--test-source` | send a test pattern instead of the screen (connectivity check) |
-| `record --out file.mkv` | save the stream instead of watching |
-| `--dry-run` | print the ffmpeg/ffplay commands |
+| `--no-share` / `--no-view` | `connect` with one direction off at the start |
+
+Defaults come from the settings file, which the window also edits. `archcast --help` lists
+everything. `archcast doctor` (or **Check this PC** in the window) shows which tools and GPU
+encoders work.
 
 ## If it doesn't connect
 
-1. Same `--port` and same `ARCHCAST_KEY` on both sides? Correct public IPs?
-2. Clocks in sync (compare `doctor` output, must be within ~2 s)?
-3. Try `--test-source` on the sharer to rule out capture problems.
-4. Some NATs (mobile/CGNAT, "symmetric" NAT) can't be punched. Options, no relay involved:
-   - forward the UDP ports `7001-7008` and `7101-7108` on **one** router to that PC, or
-   - both join the same Tailscale/ZeroTier network and use those IPs as `--peer`.
-5. Behind two routers (ISP modem + own router)? Try `ARCHCAST_PUNCH_TTL=4` on that side.
+1. Did you both click Connect / run the command, each with the **other's** public IP?
+2. **"different key"**: the check codes differ. Agree on one key again (see above).
+3. **"older archcast"**: install the same version on both PCs.
+4. Clocks must agree within about 2 seconds (normal internet time sync is fine). Compare the
+   clocks shown by `archcast doctor` or in the window.
+5. Some routers (mobile/CGNAT, "symmetric" NAT) can't be punched through. Without any relay:
+   - forward UDP ports `7001-7008` on **one** of the two routers to that PC, or
+   - both join the same Tailscale/ZeroTier network and use those IPs.
+6. Behind two routers (ISP modem plus your own router)? Try `ARCHCAST_PUNCH_TTL=4` on that side.
+7. Same port on both sides (`--port`, default 7001)?
 
-## Making a release
+`ARCHCAST_DEBUG=1` prints the ffmpeg commands archcast runs.
 
-From the GitHub website, no terminal needed: **Actions > build > Run workflow**, then pick:
+## Signed local packages (Arch)
 
-- `release-from-run` + the run ID of a green build (the number in its URL): publishes that
-  run's files as release `v<version>`, **without rebuilding**. Usual choice after a PR's
-  `run-ci` build passed.
-- `build-and-release`: builds and tests everything, then publishes.
-- `build`: builds and tests only.
-
-The release is a prerelease with the MSI, the portable exe, the Arch package and
-`SHA256SUMS.txt`. Pushing a tag `vX.Y.Z` also works; if you create a release by hand in the UI
-with a new `vX.Y.Z` tag, the workflow builds and attaches the files to it. The tag must match
-`version` in `Cargo.toml` (and `pkgver` in `packaging/arch/PKGBUILD`), so bump both first for a
-new version.
-
-Pull requests are built once, right before merging: add the `run-ci` label to the PR (or
-mark a draft PR ready for review). Commits alone don't start builds.
-
-## Build the Windows MSI + portable exe on Arch Linux
+If `pacman -U` says *package missing required signature*, your `pacman.conf` requires signed
+local packages. Sign them with your own GPG key and trust that key once:
 
 ```bash
-sudo pacman -S --needed rustup mingw-w64-gcc msitools curl unzip zip
-rustup target add x86_64-pc-windows-gnu
-./packaging/windows/build-windows-on-linux.sh   # -> dist-local/
+gpg --export --armor YOUR_KEY_FINGERPRINT > /tmp/my-pacman-key.asc
 ```
 
-Cross-compiled with MinGW, MSI made by msitools' `wixl`. It installs the same things as the
-CI MSI (same UpgradeCode, so each upgrades the other) except the Windows Firewall exception.
+```bash
+sudo pacman-key --add /tmp/my-pacman-key.asc
+```
+
+```bash
+sudo pacman-key --lsign-key YOUR_KEY_FINGERPRINT
+```
+
+```bash
+makepkg -f --sign --key YOUR_KEY_FINGERPRINT -si
+```
+
+For a downloaded package, check it against `SHA256SUMS.txt`, then sign it before installing:
+
+```bash
+gpg --detach-sign --local-user YOUR_KEY_FINGERPRINT archcast-X.Y.Z-1-x86_64.pkg.tar.zst
+```
 
 ## How it works
 
 ```
-ffmpeg (SRT listener) ─ 127.0.0.1 ─ archcast UDP :70xx ══ internet, direct ══ archcast UDP :70xx ─ 127.0.0.1 ─ ffplay (SRT caller)
+my ffmpeg (SRT listener) ─┐                                          ┌─ friend's ffplay (SRT caller)
+                          ├─ 127.0.0.1 ─ archcast ══ UDP, direct ══ archcast ─ 127.0.0.1 ─┤
+my ffplay (SRT caller)  ──┘                                          └─ friend's ffmpeg (SRT listener)
 ```
 
-- Every 12 s both sides move to the next port in `N..N+7` (picked from the wall clock), so they
-  always try the same port at the same moment.
-- In the first 3 s of each window, punch packets go out with a small TTL (default 3): they open
-  our own NAT but expire before reaching the peer's router. An early unsolicited packet would
-  make the peer's NAT pick a random port and the punch would fail.
-- After that, full packets cross both NATs, each side locks onto the other, and from then on the
-  tool just forwards opaque, encrypted SRT packets (keepalive every 1 s, re-punch after 10 s
-  of silence).
+- **Finding each other:** every 12 s both sides move to the next port in `7001..7008`, picked
+  from the clock, so they always try the same port at the same moment. In the first 3 s of each
+  window, packets go out with a small TTL: they open our own router but expire before reaching
+  the friend's (an early unsolicited packet would make that router remap the port).
+- **Proving the key:** the handshake packets carry an HMAC-SHA256 tag made with a key derived from
+  the shared key and the current 12-second window. The link opens only on a valid tag from the
+  friend's IP. A stranger, or a friend with a different key, never gets a link.
+- **Two channels, one link:** each packet carries a one-byte channel tag, so both directions share
+  the same punched port. The handshake packets double as keepalives and tell the other side what
+  you are doing (sharing, watching, streaming).
+- **Video:** SRT (AES-256, retransmissions, low latency) runs end-to-end between ffmpeg and ffplay.
+  Its passphrase is derived from the shared key, so the key itself never appears in a command
+  line or the process list.
+- **Encoding:** H.264, low-latency settings, a keyframe every 2 s so a lost packet heals quickly.
+  The first working encoder is picked by encoding a few test frames; if a GPU encoder fails
+  mid-session, the next stream uses the CPU.
 
-Tested here with two Linux network namespaces behind two simulated stateful NAT routers
-(late-joining peer, two-way at once, wrong key rejected).
+## Build from source
 
-## Local sandboxed test (Arch + Hyprland)
+```bash
+cargo build --release
+```
+
+```bash
+cargo test
+```
+
+The Windows MSI and portable exe can also be built on Arch Linux (cross-compiled with MinGW,
+MSI made by msitools' `wixl`; this MSI has no firewall exception):
+
+```bash
+sudo pacman -S --needed rustup mingw-w64-gcc msitools curl unzip zip
+```
+
+```bash
+rustup target add x86_64-pc-windows-gnu
+```
+
+```bash
+./packaging/windows/build-windows-on-linux.sh
+```
+
+Sandboxed local test on Arch + Hyprland (share and record over the real link, inside a
+bubblewrap sandbox with only loopback networking; `ENCODER=cpu|vaapi` to force one):
 
 ```bash
 sudo pacman -S --needed bubblewrap wf-recorder ffmpeg alacritty rust jq
 ```
 
 ```bash
-./run-test.sh   # -> out/viewer.mp4 + out/frame-*.png
+./run-test.sh
 ```
 
-Runs share and record over the real link code (127.0.0.1 ↔ 127.0.0.2) inside a bubblewrap
-sandbox with no network except loopback.
+## Making a release
 
-## Known limits (alpha)
+From the GitHub website: **Actions > build > Run workflow**, then pick:
 
-- Video only, no audio, no remote control.
-- From a Windows terminal, `archcast.exe ...` prints into that terminal but the prompt comes
-  back immediately (it is a GUI-subsystem exe); use `start /wait archcast.exe ...` to wait.
+- `release-from-run` plus the run ID of a green build (the number in its URL): publishes that
+  run's files as release `v<version>` **without rebuilding**.
+- `build-and-release`: builds and tests everything, then publishes.
+- `build`: builds and tests only.
+
+The release has the MSI, the portable exe, the Arch package and `SHA256SUMS.txt`. The tag must
+match `version` in `Cargo.toml` and `pkgver` in `packaging/arch/PKGBUILD`; bump both for a new
+version. Pull requests are built once, right before merging: add the `run-ci` label.
+
+## Limits
+
+- Exactly two people; video only (no audio, no remote control).
+- Watching uses the CPU to decode (cheap for H.264). Hardware decoding is not used.
+- Linux sharing needs a wlroots compositor (Hyprland, Sway, ...); GNOME/KDE are not supported.
+- On Linux with a GPU encoder, `--max-width` is not applied (the screen is sent at full size).
+- From a Windows terminal the prompt returns at once (archcast is a GUI-subsystem exe); use
+  `start /wait archcast.exe ...` to wait for it.
 - The Windows builds ship ffmpeg (GPL, from BtbN/FFmpeg-Builds); its license is installed as
   `FFMPEG-LICENSE.txt`.
-- Windows capture is `gdigrab` (CPU); fine for 1080p30 on most PCs.
-- The secret is visible in the process list on each PC (it's in the ffmpeg command line).
-- Bandwidth: ~4 Mbit/s upload by default for the sharer.
+- Protocol version 2: archcast 0.2 does not talk to 0.1.

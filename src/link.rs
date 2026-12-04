@@ -603,7 +603,9 @@ mod tests {
     fn hello_wrong_key_tampered_stale() {
         let k = config::link_key("a-shared-key");
         let p = encode_hello(&k, &h(1, 1000));
-        assert!(matches!(decode_hello(&config::link_key("other-key-123"), &p, 1000), Rx::BadKey));
+        let mut wrong_k = k;
+        wrong_k[0] ^= 1;
+        assert!(matches!(decode_hello(&wrong_k, &p, 1000), Rx::BadKey));
         let mut t = p;
         t[12] ^= 4; // flip a flag
         assert!(matches!(decode_hello(&k, &t, 1000), Rx::BadKey));

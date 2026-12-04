@@ -150,21 +150,29 @@ Without `archcast update`, installing a newer MSI over the old one also upgrades
 
 ### Release signing key (maintainers, once)
 
-Generate the key on your own PC, never in CI or a shared machine:
+Before the first release, agree with the maintainers on one canonical Ed25519 release-signing key
+pair and who will keep its private half. Do not generate separate keys: the public half is built
+into archcast, so every release must be signed by the matching private half.
+
+The designated maintainer generates the key on their own PC, never in CI or a shared machine:
 
 ```bash
 openssl genpkey -algorithm ed25519 -out archcast-release-signing.pem
 ```
 
+Derive the public half and have maintainers confirm it is the agreed key:
+
 ```bash
 openssl pkey -in archcast-release-signing.pem -pubout -outform DER | tail -c 32 | base64 > packaging/release-signing.pub
 ```
 
-Commit `packaging/release-signing.pub`. Add the **content** of `archcast-release-signing.pem` as
-the repository secret `ARCHCAST_SIGNING_KEY` (Settings > Secrets and variables > Actions), then
-keep the `.pem` offline as a backup. With a public key committed, the release workflow refuses to
-publish without a valid signature. If the private key is ever lost or leaked, make a new one;
-copies built with the old key must then be updated by hand once.
+Commit `packaging/release-signing.pub`, then add the **content** of
+`archcast-release-signing.pem` as the repository secret `ARCHCAST_SIGNING_KEY` (Settings > Secrets
+and variables > Actions). Do not commit or send the private key in chat; restrict access to the
+secret and keep an encrypted offline backup. The release workflow checks that the secret matches
+the committed public key and refuses to publish if it cannot produce a valid signature. If the
+private key is ever lost or leaked, agree on a replacement key pair and update the committed
+public key; copies built with the old key must then be updated by hand once.
 
 ## If it doesn't connect
 

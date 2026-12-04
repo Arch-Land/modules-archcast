@@ -34,6 +34,7 @@ pub struct Settings {
     /// auto | cpu | nvenc | qsv | amf | vaapi
     pub encoder: String,
     pub test_source: bool,
+    /// Video buffer (SRT latency) in ms; 0 = automatic from the measured round-trip time.
     pub latency_ms: u32,
 }
 
@@ -52,7 +53,7 @@ impl Default for Settings {
             region: String::new(),
             encoder: "auto".into(),
             test_source: false,
-            latency_ms: 300,
+            latency_ms: 0,
         }
     }
 }
@@ -81,6 +82,7 @@ impl Settings {
 
     pub fn parse(text: &str) -> Self {
         let mut s = Self::default();
+        let mut version = 1;
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             let v = v.trim().to_string();
@@ -101,8 +103,12 @@ impl Settings {
                 "encoder" => s.encoder = v,
                 "test_source" => s.test_source = b,
                 "latency_ms" => s.latency_ms = v.parse().unwrap_or(s.latency_ms),
+                "settings_version" => version = v.parse().unwrap_or(1),
                 _ => {}
             }
+        }
+        if version < 2 && s.latency_ms == 300 {
+            s.latency_ms = 0; // 300 was the old fixed default: switch to automatic
         }
         s
     }
@@ -111,7 +117,7 @@ impl Settings {
         let b = |x: bool| if x { "1" } else { "0" };
         format!(
             "# archcast settings (contains your shared key: keep this file private)\n\
-             peer={}\nkey={}\nport={}\nshare={}\nview={}\nfps={}\nbitrate_mbit={}\nmax_width={}\n\
+             settings_version=2\npeer={}\nkey={}\nport={}\nshare={}\nview={}\nfps={}\nbitrate_mbit={}\nmax_width={}\n\
              monitor={}\nregion={}\nencoder={}\ntest_source={}\nlatency_ms={}\n",
             self.peer.trim(),
             self.key.trim(),
@@ -263,7 +269,9 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(Settings::parse(&s.to_text()), s);
-        let old = Settings::parse("base_port=7100\noutput=DP-2\nrole=B\n");
-        assert_eq!((old.port, old.monitor.as_str()), (7100, "DP-2"));
+        let old = Settings::parse("base_port=7100\noutput=DP-2\nrole=B\nlatency_ms=300\n");
+        assert_eq!((old.port, old.monitor.as_str(), old.latency_ms), (7100, "DP-2", 0));
+        let custom = Settings::parse("settings_version=2\nlatency_ms=300\n");
+        assert_eq!(custom.latency_ms, 300);
     }
 }

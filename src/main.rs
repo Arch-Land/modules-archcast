@@ -67,7 +67,8 @@ OPTIONS (default: from the settings file, which the GUI also uses):
   --region WxH+X+Y  Windows: share only this rectangle of the desktop
   --test-source     send a test pattern instead of the screen
   --no-share / --no-view   connect: start with sharing / watching off
-  --latency MS      buffer for retransmissions (default 300; raise on bad connections)
+  --latency MS|auto video buffer for retransmissions (default auto: ~4x the measured round trip,
+                    min 80 ms; set e.g. 400 if the video stutters on a bad connection)
   --out FILE        record: output file (default archcast-<time>.mkv)
   --seconds N       share: quit N seconds after the stream started (tests)
   --bind IP         local IP to bind (same-PC tests)
@@ -170,7 +171,10 @@ fn parse(mode: Mode, args: &[String], mut s: Settings) -> Result<Run, String> {
             "--peer" => r.peer = Some(val(a)?),
             "--port" => s.port = num(&val(a)?, a)?,
             "--key" => s.key = val(a)?,
-            "--latency" => s.latency_ms = num(&val(a)?, a)?,
+            "--latency" => {
+                let v = val(a)?;
+                s.latency_ms = if v == "auto" { 0 } else { num(&v, a)? };
+            }
             "--bind" => r.bind = Some(num(&val(a)?, a)?),
             "--fps" => s.fps = num(&val(a)?, a)?,
             "--bitrate" => {
@@ -459,7 +463,7 @@ fn doctor() -> Result<(), String> {
             region: None,
             encoder: "auto".into(),
             test_source: false,
-            latency_ms: 300,
+            latency_ms: 0,
             seconds: None,
             srt_pass: String::new(),
             record_to: None,

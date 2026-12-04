@@ -112,7 +112,7 @@ Windows `--monitor 1` picks the second monitor, or `--region 1920x1080+1920+0` a
 | `--encoder auto\|cpu\|nvenc\|qsv\|amf\|vaapi` | video encoder (default `auto`: the GPU if it works) |
 | `--fps 30` / `--bitrate 4M` / `--max-width 1920` | quality vs. upload bandwidth |
 | `--monitor M` / `--region WxH+X+Y` | which screen to share (see above) |
-| `--latency 300` | ms of buffer for retransmissions; raise on bad connections |
+| `--latency auto` | video buffer for retransmissions: `auto` (default) = about 4x the measured round trip, min 80 ms; or a fixed number of ms, e.g. `400` if the video stutters |
 | `--port 7001` | base UDP port, same on both PCs (uses 7001-7008) |
 | `--test-source` | send a test pattern instead of the screen (connectivity check) |
 | `--no-share` / `--no-view` | `connect` with one direction off at the start |
@@ -179,7 +179,10 @@ copies built with the old key must then be updated by hand once.
 6. Behind two routers (ISP modem plus your own router)? Try `ARCHCAST_PUNCH_TTL=4` on that side.
 7. Same port on both sides (`--port`, default 7001)?
 
-`ARCHCAST_DEBUG=1` prints the ffmpeg commands archcast runs.
+`ARCHCAST_DEBUG=1` prints the ffmpeg commands archcast runs. With `--test-source`,
+`ARCHCAST_TEST_CLOCK=1` stamps the sender's clock (ms) on the test pattern, to measure the delay
+by comparing with the viewer's clock; `ARCHCAST_TEST_IMPAIR=20:1` delays outgoing packets by
+20 ms and drops 1% (simulated bad connection).
 
 ## Signed local packages (Arch)
 
@@ -229,6 +232,11 @@ my ffplay (SRT caller)  ──┘                                          └�
 - **Video:** SRT (AES-256, retransmissions, low latency) runs end-to-end between ffmpeg and ffplay.
   Its passphrase is derived from the shared key, so the key itself never appears in a command
   line or the process list.
+- **Low delay:** the video buffer is sized from the round-trip time the link measures (about
+  4x, min 80 ms), the encoder runs in zero-latency mode with a half-second rate buffer, nothing is
+  held back for stream analysis, and the player shows each frame as soon as it is decoded. Over
+  loopback the whole chain (capture, encode, encrypt, send, decode, display) measures about 200 ms;
+  over the internet add the one-way trip and the buffer.
 - **Encoding:** H.264, low-latency settings, a keyframe every 2 s so a lost packet heals quickly.
   The first working encoder is picked by encoding a few test frames; if a GPU encoder fails
   mid-session, the next stream uses the CPU.

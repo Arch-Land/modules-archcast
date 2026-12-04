@@ -46,6 +46,7 @@ struct Live {
     progress: String,
     view_closed: bool,
     update: String,
+    rtt: String,
 }
 
 struct Session {
@@ -141,6 +142,7 @@ fn pump_lines(mut r: Box<dyn Read + Send>, live: Arc<Mutex<Live>>, log: Arc<Mute
                     }
                     "encoder" => l.encoder = value.into(),
                     "update" => l.update = value.into(),
+                    "rtt" => l.rtt = value.into(),
                     _ => {}
                 }
                 continue;
@@ -243,7 +245,7 @@ impl App {
             "--bitrate".into(), format!("{}M", s.bitrate_mbit),
             "--max-width".into(), s.max_width.to_string(),
             "--encoder".into(), s.encoder.clone(),
-            "--latency".into(), s.latency_ms.to_string(),
+            "--latency".into(), if s.latency_ms == 0 { "auto".into() } else { s.latency_ms.to_string() },
         ];
         if !s.share {
             a.push("--no-share".into());
@@ -379,6 +381,7 @@ impl App {
             return;
         }
         let (text, color) = match l.link.as_str() {
+            "open" if !l.rtt.is_empty() => (format!("Connected directly to {} (encrypted), round trip {} ms", l.remote, l.rtt), GREEN),
             "open" => (format!("Connected directly to {} (encrypted)", l.remote), GREEN),
             "badkey" => ("Your friend answers, but with a DIFFERENT key: compare the check codes.".into(), RED),
             "oldversion" => ("Your friend runs an older archcast: both need the same version.".into(), RED),
@@ -514,9 +517,20 @@ impl App {
                         ui.add(egui::TextEdit::singleline(&mut self.s.region).hint_text("optional: 1920x1080+0+0").desired_width(200.0));
                         ui.end_row();
                     }
-                    ui.label("Buffer");
-                    ui.add(egui::DragValue::new(&mut self.s.latency_ms).range(80..=3000).suffix(" ms"))
-                        .on_hover_text("Higher = smoother on bad connections, more delay");
+                    ui.label("Video buffer");
+                    ui.horizontal(|ui| {
+                        let mut auto = self.s.latency_ms == 0;
+                        if ui.checkbox(&mut auto, "automatic")
+                            .on_hover_text("About 4x the measured round trip to your friend (min 80 ms): as little delay as the connection allows")
+                            .changed()
+                        {
+                            self.s.latency_ms = if auto { 0 } else { 300 };
+                        }
+                        if !auto {
+                            ui.add(egui::DragValue::new(&mut self.s.latency_ms).range(40..=3000).suffix(" ms"))
+                                .on_hover_text("Higher = smoother on bad connections, more delay");
+                        }
+                    });
                     ui.end_row();
                     ui.label("UDP port");
                     ui.horizontal(|ui| {

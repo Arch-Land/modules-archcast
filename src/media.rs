@@ -33,6 +33,7 @@ pub struct MediaOpts {
     /// auto | cpu | nvenc | qsv | amf | vaapi
     pub encoder: String,
     pub test_source: bool,
+    /// SRT buffer in ms; 0 = automatic from the measured round-trip time.
     pub latency_ms: u32,
     /// Share: stop the whole program this many seconds after the first stream started.
     pub seconds: Option<u64>,
@@ -52,10 +53,36 @@ fn debug_cmd(prog: &str, args: &[String]) {
     }
 }
 
-fn srt_params(m: &MediaOpts) -> String {
+/// Input analysis limits: the defaults (5 MB / 5 s) hold back seconds of video at the start,
+/// which then stays as permanent delay.
+const PROBESIZE: &str = "65536";
+const ANALYZE_US: &str = "100000";
+
+/// Encoder buffer of half a second ("4M" -> "2000k"): a smaller buffer = less queueing delay.
+fn half_second(bitrate: &str) -> String {
+    match bitrate.trim_end_matches(['M', 'm']).parse::<u64>() {
+        Ok(mbit) => format!("{}k", mbit * 500),
+        Err(_) => bitrate.to_string(),
+    }
+}
+
+/// SRT receive buffer (ms). Fixed if set, else automatic from the measured round-trip time:
+/// about 4 x RTT leaves room for retransmissions (SRT's guidance), min 80 ms, max 2 s.
+pub fn srt_latency_ms(fixed: u32, rtt_ms: Option<u32>) -> u32 {
+    if fixed > 0 {
+        return fixed;
+    }
+    match rtt_ms {
+        Some(r) => (r * 4 + 20).clamp(80, 2000),
+        None => 200,
+    }
+}
+
+fn srt_params(m: &MediaOpts, link: &Link) -> String {
+    let lat = srt_latency_ms(m.latency_ms, link.rtt_ms());
     format!(
         "transtype=live&latency={}&pbkeylen=32&enforced_encryption=1&passphrase={}",
-        m.latency_ms as u64 * 1000,
+        lat as u64 * 1000,
         m.srt_pass
     )
 }
@@ -110,33 +137,34 @@ impl Enc {
         let w = m.max_width.max(320);
         let scale = format!("{pre_filter}scale='trunc(min({w},iw)/2)*2':-2");
         let b = m.bitrate.clone();
+        let buf = half_second(&b);
         let gop = (m.fps * 2).to_string();
         let mut a: Vec<String> = vec!["-vf".into()];
         match self {
             Enc::Cpu => {
                 a.push(format!("{scale},format=yuv420p"));
                 a.extend(s(&["-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-crf", "23"]));
-                a.extend(["-maxrate".into(), b.clone(), "-bufsize".into(), b]);
+                a.extend(["-maxrate".into(), b, "-bufsize".into(), buf]);
             }
             Enc::Nvenc => {
                 a.push(format!("{scale},format=nv12"));
                 a.extend(s(&["-c:v", "h264_nvenc", "-preset", "p4", "-tune", "ll", "-zerolatency", "1", "-rc", "cbr"]));
-                a.extend(["-b:v".into(), b.clone(), "-maxrate".into(), b.clone(), "-bufsize".into(), b]);
+                a.extend(["-b:v".into(), b.clone(), "-maxrate".into(), b, "-bufsize".into(), buf.clone()]);
             }
             Enc::Qsv => {
                 a.push(format!("{scale},format=nv12"));
                 a.extend(s(&["-c:v", "h264_qsv", "-preset", "veryfast", "-async_depth", "1"]));
-                a.extend(["-b:v".into(), b.clone(), "-maxrate".into(), b.clone(), "-bufsize".into(), b]);
+                a.extend(["-b:v".into(), b.clone(), "-maxrate".into(), b, "-bufsize".into(), buf.clone()]);
             }
             Enc::Amf => {
                 a.push(format!("{scale},format=nv12"));
                 a.extend(s(&["-c:v", "h264_amf", "-usage", "ultralowlatency", "-quality", "speed", "-rc", "cbr"]));
-                a.extend(["-b:v".into(), b.clone(), "-maxrate".into(), b.clone(), "-bufsize".into(), b]);
+                a.extend(["-b:v".into(), b.clone(), "-maxrate".into(), b, "-bufsize".into(), buf.clone()]);
             }
             Enc::Vaapi(_) => {
                 a.push(format!("{scale},format=nv12,hwupload"));
                 a.extend(s(&["-c:v", "h264_vaapi", "-rc_mode", "CBR"]));
-                a.extend(["-b:v".into(), b.clone(), "-maxrate".into(), b.clone(), "-bufsize".into(), b]);
+                a.extend(["-b:v".into(), b.clone(), "-maxrate".into(), b, "-bufsize".into(), buf.clone()]);
             }
         }
         a.extend(["-g".into(), gop, "-bf".into(), "0".into()]);
@@ -157,7 +185,7 @@ impl Enc {
                     a.extend(p(kv.into()));
                 }
                 a.extend(p(format!("maxrate={b}")));
-                a.extend(p(format!("bufsize={b}")));
+                a.extend(p(format!("bufsize={}", half_second(b))));
             }
             Enc::Nvenc => {
                 a.extend(["-x".into(), "yuv420p".into()]);
@@ -166,14 +194,14 @@ impl Enc {
                 }
                 a.extend(p(format!("b={b}")));
                 a.extend(p(format!("maxrate={b}")));
-                a.extend(p(format!("bufsize={b}")));
+                a.extend(p(format!("bufsize={}", half_second(b))));
             }
             Enc::Vaapi(dev) => {
                 a.extend(["-d".into(), dev.clone()]);
                 a.extend(p("rc_mode=CBR".into()));
                 a.extend(p(format!("b={b}")));
                 a.extend(p(format!("maxrate={b}")));
-                a.extend(p(format!("bufsize={b}")));
+                a.extend(p(format!("bufsize={}", half_second(b))));
             }
             Enc::Qsv | Enc::Amf => {}
         }
@@ -287,7 +315,16 @@ impl Capture {
         let fps = m.fps.to_string();
         match self {
             Capture::Test => {
-                (s(&["-re", "-f", "lavfi", "-i", &format!("testsrc2=size=1280x720:rate={fps}")]), String::new())
+                // ARCHCAST_TEST_CLOCK=1: stamp the sender's wall clock (ms) on each frame, to
+                // measure the delay end to end (compare with the viewer's clock).
+                let clock = if std::env::var_os("ARCHCAST_TEST_CLOCK").is_some() {
+                    "settb=1/1000,setpts=RTCTIME/1000,drawtext=text='%{pts\\:flt}':fontsize=48:fontcolor=white:\
+                     box=1:boxcolor=black:x=20:y=60,setpts=N/FRAME_RATE/TB,"
+                        .to_string()
+                } else {
+                    String::new()
+                };
+                (s(&["-re", "-f", "lavfi", "-i", &format!("testsrc2=size=1280x720:rate={fps}")]), clock)
             }
             Capture::Gdi(region) => {
                 let mut a = s(&["-f", "gdigrab", "-draw_mouse", "1", "-framerate", &fps]);
@@ -393,11 +430,12 @@ impl Wayland {
 }
 
 fn share_url(link: &Link, m: &MediaOpts) -> String {
-    format!("srt://127.0.0.1:{}?mode=listener&{}", link.share_port, srt_params(m))
+    format!("srt://127.0.0.1:{}?mode=listener&{}", link.share_port, srt_params(m, link))
 }
 
 fn spawn_stream(link: &Link, m: &MediaOpts, cap: &Capture, enc: &Enc, wl: &mut Option<Wayland>) -> io::Result<Proc> {
-    let out = s(&["-f", "mpegts", "-flush_packets", "1"]);
+    // no muxer delay/preload: packets go out as soon as they are encoded
+    let out = s(&["-f", "mpegts", "-muxdelay", "0", "-muxpreload", "0", "-flush_packets", "1"]);
     let url = share_url(link, m);
     if *cap == Capture::Wayland {
         if wl.as_mut().is_some_and(|w| w.rec.try_wait().is_some() || w.enc != *enc) {
@@ -408,7 +446,8 @@ fn spawn_stream(link: &Link, m: &MediaOpts, cap: &Capture, enc: &Enc, wl: &mut O
         }
         let w = wl.as_ref().expect("just started");
         let mut a = s(&["-hide_banner", "-loglevel", "warning", "-stats", "-stats_period", "2",
-                        "-fflags", "nobuffer", "-f", "mpegts", "-i", "-", "-c", "copy"]);
+                        "-fflags", "nobuffer", "-probesize", PROBESIZE, "-analyzeduration", ANALYZE_US,
+                        "-f", "mpegts", "-i", "-", "-c", "copy"]);
         a.extend(out);
         a.push(url);
         debug_cmd("ffmpeg", &a);
@@ -465,6 +504,15 @@ pub fn share_loop(link: &Link, m: &MediaOpts) {
             event("encoder", &enc.label());
             (cap, enc)
         });
+        if m.latency_ms == 0 {
+            // automatic buffer: needs a round-trip measurement (normally there within ~1 s)
+            let rtt = link.wait_rtt(Duration::from_secs(3));
+            eprintln!(
+                "[share] round trip {} -> video buffer {} ms",
+                rtt.map(|r| format!("{r} ms")).unwrap_or_else(|| "unknown".into()),
+                srt_latency_ms(0, rtt)
+            );
+        }
         let mut p = match spawn_stream(link, m, cap, enc, &mut wl) {
             Ok(p) => p,
             Err(e) => {
@@ -536,16 +584,18 @@ fn missing_hint(e: &io::Error) -> &'static str {
 // ---------------------------------------------------------------------------------------------
 
 fn spawn_viewer(link: &Link, m: &MediaOpts) -> io::Result<Proc> {
-    let url = format!("srt://127.0.0.1:{}?mode=caller&connect_timeout=4000&{}", link.view_port, srt_params(m));
+    let url = format!("srt://127.0.0.1:{}?mode=caller&connect_timeout=4000&{}", link.view_port, srt_params(m, link));
     if let Some(out) = &m.record_to {
-        let mut a = s(&["-hide_banner", "-loglevel", "warning", "-stats", "-stats_period", "2", "-y", "-f", "mpegts", "-i"]);
+        let mut a = s(&["-hide_banner", "-loglevel", "warning", "-stats", "-stats_period", "2", "-y",
+                            "-probesize", PROBESIZE, "-analyzeduration", ANALYZE_US, "-f", "mpegts", "-i"]);
         a.push(url);
         a.extend(s(&["-c", "copy", out]));
         debug_cmd("ffmpeg", &a);
         return Proc::spawn(hidden_cmd(tool("ffmpeg")).args(&a), Graceful::QuitKey);
     }
     let mut a = s(&["-hide_banner", "-loglevel", "warning", "-nostats", "-window_title", "archcast: friend's screen",
-                    "-fflags", "nobuffer", "-flags", "low_delay", "-framedrop", "-autoexit", "-f", "mpegts", "-i"]);
+                    "-fflags", "nobuffer", "-flags", "low_delay", "-framedrop", "-autoexit", "-vf", "setpts=0",
+                    "-probesize", PROBESIZE, "-analyzeduration", ANALYZE_US, "-f", "mpegts", "-i"]);
     a.push(url);
     debug_cmd("ffplay", &a);
     Proc::spawn(hidden_cmd(tool("ffplay")).args(&a).stdin(Stdio::null()), Graceful::Kill)
@@ -637,6 +687,16 @@ pub fn view_loop(link: &Link, m: &MediaOpts) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_latency() {
+        assert_eq!(srt_latency_ms(300, Some(5)), 300);
+        assert_eq!(srt_latency_ms(0, Some(1)), 80);
+        assert_eq!(srt_latency_ms(0, Some(40)), 180);
+        assert_eq!(srt_latency_ms(0, Some(5000)), 2000);
+        assert_eq!(srt_latency_ms(0, None), 200);
+        assert_eq!(half_second("4M"), "2000k");
+    }
 
     #[test]
     fn regions() {

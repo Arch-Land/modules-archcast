@@ -26,8 +26,8 @@ use sha2::Sha256;
 use std::env;
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -45,8 +45,8 @@ const T_FROM_SHARER: u8 = 2;
 const T_FROM_VIEWER: u8 = 3;
 const T_BYE: u8 = 4;
 const MAGIC: &[u8; 3] = b"AC2";
-const HELLO_LEN: usize = 37;
-const TAG_AT: usize = 21;
+const HELLO_LEN: usize = 47;
+const TAG_AT: usize = 31;
 
 pub const WINDOW_SECS: u64 = 12;
 const LOW_TTL_SECS: u64 = 3;
@@ -63,7 +63,10 @@ fn punch_ttl() -> u32 {
 }
 
 // ---------------------------------------------------------------------------------------------
-// HELLO / BYE packets: [type][AC2][nonce 8][flags][window u64 BE][HMAC-SHA256 tag, first 16]
+// HELLO / BYE packets (big endian):
+//   [type][AC2][nonce 8][flags][window u64][ts u32][echo u32][hold u16][HMAC-SHA256 tag, first 16]
+// ts = sender's monotonic ms clock (+1, 0 = none); echo = the last ts received from the peer and
+// hold = ms since it arrived, so the peer can measure the round-trip time.
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -72,6 +75,9 @@ struct Hello {
     nonce: [u8; 8],
     flags: u8,
     window: u64,
+    ts: u32,
+    echo: u32,
+    hold: u16,
 }
 
 fn tag(key: &[u8; 32], body: &[u8]) -> Hmac<Sha256> {
@@ -87,6 +93,9 @@ fn encode_hello(key: &[u8; 32], h: &Hello) -> [u8; HELLO_LEN] {
     p[4..12].copy_from_slice(&h.nonce);
     p[12] = h.flags;
     p[13..21].copy_from_slice(&h.window.to_be_bytes());
+    p[21..25].copy_from_slice(&h.ts.to_be_bytes());
+    p[25..29].copy_from_slice(&h.echo.to_be_bytes());
+    p[29..31].copy_from_slice(&h.hold.to_be_bytes());
     let t = tag(key, &p[..TAG_AT]).finalize().into_bytes();
     p[TAG_AT..].copy_from_slice(&t[..HELLO_LEN - TAG_AT]);
     p
@@ -115,7 +124,16 @@ fn decode_hello(key: &[u8; 32], p: &[u8], now_window: u64) -> Rx {
     if window.abs_diff(now_window) > 1 {
         return Rx::Other; // stale (replayed) or clocks far apart
     }
-    Rx::Hello(Hello { kind: p[0], nonce: p[4..12].try_into().expect("8 bytes"), flags: p[12], window })
+    let u32_at = |i: usize| u32::from_be_bytes(p[i..i + 4].try_into().expect("4 bytes"));
+    Rx::Hello(Hello {
+        kind: p[0],
+        nonce: p[4..12].try_into().expect("8 bytes"),
+        flags: p[12],
+        window,
+        ts: u32_at(21),
+        echo: u32_at(25),
+        hold: u16::from_be_bytes([p[29], p[30]]),
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -143,13 +161,42 @@ struct Shared {
     wan: Mutex<Option<(UdpSocket, SocketAddr)>>,
     view_app: Mutex<Option<SocketAddr>>,
     closed: AtomicBool,
+    epoch: Instant,
+    /// Last ts received from the friend and when it arrived.
+    peer_ts: Mutex<Option<(u32, Instant)>>,
+    /// Smoothed round-trip time in ms (0 = not measured yet).
+    rtt_ms: AtomicU32,
 }
 
 impl Shared {
+    fn now_ms(&self) -> u32 {
+        (self.epoch.elapsed().as_millis() as u32).wrapping_add(1)
+    }
+
     fn hello(&self, kind: u8) -> [u8; HELLO_LEN] {
         let window = unix_now().as_secs() / WINDOW_SECS;
         let flags = self.my_flags.load(Ordering::SeqCst);
-        encode_hello(&self.key, &Hello { kind, nonce: self.nonce, flags, window })
+        let (echo, hold) = match *self.peer_ts.lock().unwrap() {
+            Some((ts, at)) => (ts, at.elapsed().as_millis().min(u16::MAX as u128) as u16),
+            None => (0, 0),
+        };
+        encode_hello(&self.key, &Hello { kind, nonce: self.nonce, flags, window, ts: self.now_ms(), echo, hold })
+    }
+
+    /// Bookkeeping for every authenticated HELLO from the friend: keep its ts for echoing, and
+    /// take an RTT sample from its echo of ours.
+    fn on_hello(&self, h: &Hello) {
+        *self.peer_ts.lock().unwrap() = Some((h.ts, Instant::now()));
+        if h.echo == 0 {
+            return;
+        }
+        let sample = self.now_ms().wrapping_sub(h.echo).wrapping_sub(h.hold as u32);
+        if sample > 10_000 {
+            return; // nonsense (clock wrap, reordering)
+        }
+        let old = self.rtt_ms.load(Ordering::SeqCst);
+        let new = if old == 0 { sample.max(1) } else { ((old * 7 + sample) / 8).max(1) };
+        self.rtt_ms.store(new, Ordering::SeqCst);
     }
 
     fn set_peer(&self, p: Peer) {
@@ -189,6 +236,9 @@ impl Link {
             wan: Mutex::new(None),
             view_app: Mutex::new(None),
             closed: AtomicBool::new(false),
+            epoch: Instant::now(),
+            peer_ts: Mutex::new(None),
+            rtt_ms: AtomicU32::new(0),
         });
         let share_port = UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
         let share_sock = UdpSocket::bind("127.0.0.1:0")?;
@@ -215,6 +265,20 @@ impl Link {
         let _ = self.sh.changed.wait_timeout(g, d);
     }
 
+    /// Smoothed round-trip time to the friend, once measured.
+    pub fn rtt_ms(&self) -> Option<u32> {
+        Some(self.sh.rtt_ms.load(Ordering::SeqCst)).filter(|r| *r > 0)
+    }
+
+    /// Waits up to `d` for a first round-trip measurement.
+    pub fn wait_rtt(&self, d: Duration) -> Option<u32> {
+        let end = Instant::now() + d;
+        while self.rtt_ms().is_none() && Instant::now() < end && !self.sh.closed.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(50));
+        }
+        self.rtt_ms()
+    }
+
     pub fn flags(&self) -> u8 {
         self.sh.my_flags.load(Ordering::SeqCst)
     }
@@ -228,7 +292,7 @@ impl Link {
         };
         if (old & flag != 0) != on {
             if let Some((wan, to)) = &*self.sh.wan.lock().unwrap() {
-                let _ = wan.send_to(&self.sh.hello(T_HELLO), *to);
+                wan_send(wan, &self.sh.hello(T_HELLO), *to);
             }
             self.sh.changed.notify_all();
         }
@@ -269,8 +333,52 @@ fn pump_local(sock: UdpSocket, kind: u8, learn_app: bool, sh: Arc<Shared>) {
             *sh.view_app.lock().unwrap() = Some(src);
         }
         if let Some((wan, to)) = &*sh.wan.lock().unwrap() {
-            let _ = wan.send_to(&buf[..n + 1], *to);
+            wan_send(wan, &buf[..n + 1], *to);
         }
+    }
+}
+
+/// Test only: ARCHCAST_TEST_IMPAIR="delay_ms:loss_percent" delays and drops our outgoing packets
+/// once the link is open, to check behaviour on a bad connection without kernel netem.
+type Delayed = (Instant, Vec<u8>, UdpSocket, SocketAddr);
+
+struct Impair {
+    delay: Duration,
+    loss: u32,
+    tx: Mutex<mpsc::Sender<Delayed>>,
+}
+
+fn impair() -> Option<&'static Impair> {
+    static I: OnceLock<Option<Impair>> = OnceLock::new();
+    I.get_or_init(|| {
+        let v = env::var("ARCHCAST_TEST_IMPAIR").ok()?;
+        let (d, l) = v.split_once(':')?;
+        let (delay, loss): (u64, u32) = (d.parse().ok()?, l.parse().ok()?);
+        let (tx, rx) = mpsc::channel::<Delayed>();
+        thread::spawn(move || {
+            for (due, data, sock, to) in rx {
+                thread::sleep(due.saturating_duration_since(Instant::now()));
+                let _ = sock.send_to(&data, to);
+            }
+        });
+        eprintln!("[link] TEST MODE: outgoing packets delayed {delay} ms, {loss}% dropped");
+        Some(Impair { delay: Duration::from_millis(delay), loss, tx: Mutex::new(tx) })
+    })
+    .as_ref()
+}
+
+fn wan_send(sock: &UdpSocket, data: &[u8], to: SocketAddr) {
+    let Some(i) = impair() else {
+        let _ = sock.send_to(data, to);
+        return;
+    };
+    let mut r = [0u8; 2];
+    let _ = getrandom::fill(&mut r);
+    if (u16::from_le_bytes(r) as u32) * 100 < i.loss * 65536 {
+        return;
+    }
+    if let Ok(s) = sock.try_clone() {
+        let _ = i.tx.lock().unwrap().send((Instant::now() + i.delay, data.to_vec(), s, to));
     }
 }
 
@@ -341,6 +449,7 @@ fn manager(cfg: LinkCfg, sh: Arc<Shared>, share_sock: UdpSocket, listener: Socke
             }
             match decode_hello(&sh.key, &buf[..n], unix_now().as_secs() / WINDOW_SECS) {
                 Rx::Hello(h) if h.kind == T_HELLO && h.nonce != sh.nonce => {
+                    sh.on_hello(&h);
                     found = Some((src, h));
                     break;
                 }
@@ -383,16 +492,17 @@ fn manager(cfg: LinkCfg, sh: Arc<Shared>, share_sock: UdpSocket, listener: Socke
         let mut peer_flags = h.flags;
         eprintln!("[link] friend: {}", describe(peer_flags));
         event("peer", &peer_flags.to_string());
-        let _ = sock.send_to(&sh.hello(T_HELLO), remote);
+        wan_send(&sock, &sh.hello(T_HELLO), remote);
         *sh.wan.lock().unwrap() = sock.try_clone().ok().map(|s| (s, remote));
         sh.set_peer(Peer { open: true, flags: peer_flags });
 
         let mut last_rx = Instant::now();
         let mut last_tx = Instant::now();
+        let mut last_rtt_event = Instant::now() - Duration::from_secs(4);
         let mut bye = false;
         while last_rx.elapsed() < LINK_TIMEOUT && !closed() {
             if last_tx.elapsed() >= KEEPALIVE {
-                let _ = sock.send_to(&sh.hello(T_HELLO), remote);
+                wan_send(&sock, &sh.hello(T_HELLO), remote);
                 last_tx = Instant::now();
             }
             let Ok((n, src)) = sock.recv_from(&mut buf) else { continue };
@@ -421,6 +531,12 @@ fn manager(cfg: LinkCfg, sh: Arc<Shared>, share_sock: UdpSocket, listener: Socke
                     if h.kind == T_BYE {
                         bye = true;
                         break;
+                    }
+                    sh.on_hello(&h);
+                    let rtt = sh.rtt_ms.load(Ordering::SeqCst);
+                    if rtt > 0 && last_rtt_event.elapsed() >= Duration::from_secs(5) {
+                        event("rtt", &rtt.to_string());
+                        last_rtt_event = Instant::now();
                     }
                     if src != remote {
                         remote = src; // NAT rebinding, only trusted from an authenticated HELLO
@@ -470,7 +586,7 @@ mod tests {
     use super::*;
 
     fn h(flags: u8, window: u64) -> Hello {
-        Hello { kind: T_HELLO, nonce: [7; 8], flags, window }
+        Hello { kind: T_HELLO, nonce: [7; 8], flags, window, ts: 1234, echo: 99, hold: 7 }
     }
 
     #[test]
@@ -515,6 +631,9 @@ mod tests {
             a.wait_change(Duration::from_millis(200));
         }
         assert!(a.peer().has(FLAG_VIEW) && b.peer().has(FLAG_SHARE));
+        let rtt = a.wait_rtt(Duration::from_secs(5)).expect("RTT measured");
+        assert!(rtt < 1000, "loopback RTT {rtt} ms");
+        assert!(b.wait_rtt(Duration::from_secs(5)).is_some());
 
         // A's "listener" and B's "caller"
         let a_listener = UdpSocket::bind(("127.0.0.1", a.share_port)).unwrap();

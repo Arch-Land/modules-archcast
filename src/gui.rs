@@ -281,6 +281,9 @@ impl App {
         if s.test_source {
             a.push("--test-source".into());
         }
+        if !s.audio {
+            a.push("--no-audio".into());
+        }
         match Session::start(a, s.key.trim(), self.log.clone(), ctx.clone()) {
             Ok(j) => self.session = Some(j),
             Err(e) => self.error = Some(format!("could not start: {e}")),
@@ -389,6 +392,11 @@ impl App {
                 }
             }
         });
+        // takes effect at the next Connect (the sound is part of the stream's setup)
+        let busy = self.running();
+        ui.add_enabled(!busy, egui::Checkbox::new(&mut self.s.audio, "Share my computer's sound"))
+            .on_hover_text("Send what you hear (all sound playing on this PC) with your screen")
+            .on_disabled_hover_text("Disconnect to change this");
     }
 
     fn connect_button(&mut self, ui: &mut egui::Ui) {

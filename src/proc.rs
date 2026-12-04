@@ -325,6 +325,15 @@ mod bundle {
         if dir.join(".complete").is_file() {
             return Ok(dir);
         }
+        // copies unpacked by older versions (after an update) are no longer needed
+        if let Ok(entries) = fs::read_dir(&base) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if (name.starts_with("ffmpeg-") || name.starts_with("unpack-")) && e.path() != dir {
+                    let _ = fs::remove_dir_all(e.path());
+                }
+            }
+        }
         eprintln!("[archcast] unpacking bundled ffmpeg (first run only, a few seconds)...");
         let tmp = base.join(format!("unpack-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);

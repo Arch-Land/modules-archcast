@@ -1,6 +1,6 @@
 [package]
 name = "archcast"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.97"
 description = "Direct, encrypted peer-to-peer screen sharing between two people (Windows and Arch/Wayland)"
@@ -10,6 +10,7 @@ license = "UNLICENSED"
 # getrandom, clean Ctrl+C: ctrlc. Video: external ffmpeg/ffplay (+ wf-recorder on Linux).
 [dependencies]
 ctrlc = { version = "3.5.3", features = ["termination"] }
+ed25519-dalek = "3.0.0"
 eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "clipboard", "links"] }
 getrandom = "0.4.3"
 hmac = "0.13.0"

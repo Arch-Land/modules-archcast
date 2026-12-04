@@ -45,6 +45,7 @@ struct Live {
     encoder: String,
     progress: String,
     view_closed: bool,
+    update: String,
 }
 
 struct Session {
@@ -139,6 +140,7 @@ fn pump_lines(mut r: Box<dyn Read + Send>, live: Arc<Mutex<Live>>, log: Arc<Mute
                         }
                     }
                     "encoder" => l.encoder = value.into(),
+                    "update" => l.update = value.into(),
                     _ => {}
                 }
                 continue;
@@ -168,6 +170,7 @@ struct App {
     show_key: bool,
     session: Option<Session>,
     doctor: Option<Session>,
+    updater: Option<Session>,
     log: Arc<Mutex<VecDeque<String>>>,
     error: Option<String>,
 }
@@ -191,6 +194,7 @@ impl App {
             show_key: false,
             session: None,
             doctor: None,
+            updater: None,
             log: Arc::new(Mutex::new(VecDeque::new())),
             error: None,
         }
@@ -423,6 +427,59 @@ impl App {
         }
     }
 
+    fn update_ui(&mut self, ui: &mut egui::Ui) {
+        let running = self.updater.as_mut().is_some_and(|u| u.poll().is_none());
+        let state = self.updater.as_ref().map(|u| u.live.lock().unwrap().update.clone()).unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.weak(format!("archcast {}", env!("CARGO_PKG_VERSION")));
+            if running {
+                ui.add_enabled(false, egui::Button::new("Checking..."));
+            } else if ui.button("Check for updates")
+                .on_hover_text("Asks GitHub for the newest release; it is installed only if it carries the archcast release signature")
+                .clicked()
+            {
+                self.start_updater(ui.ctx(), false);
+            }
+            let (word, rest) = state.split_once(' ').unwrap_or((state.as_str(), ""));
+            match word {
+                "uptodate" => {
+                    ui.colored_label(GREEN, "up to date");
+                }
+                "available" if !running => {
+                    ui.label(format!("version {rest} is available"));
+                    if ui.button("Install update").clicked() {
+                        self.start_updater(ui.ctx(), true);
+                    }
+                }
+                "installer" => {
+                    // the MSI replaces this exe: get out of its way
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                "done" => {
+                    ui.colored_label(GREEN, "updated: close archcast and start it again");
+                }
+                "manual" => {
+                    ui.label("downloaded and verified: see the log for the install command");
+                }
+                "error" => {
+                    ui.colored_label(RED, rest.to_string());
+                }
+                _ => {}
+            }
+        });
+    }
+
+    fn start_updater(&mut self, ctx: &egui::Context, install: bool) {
+        let mut a = vec!["update".to_string(), "--gui-child".into()];
+        if !install {
+            a.push("--check".into());
+        }
+        match Session::start(a, "", self.log.clone(), ctx.clone()) {
+            Ok(s) => self.updater = Some(s),
+            Err(e) => self.error = Some(format!("could not start the updater: {e}")),
+        }
+    }
+
     fn advanced_ui(&mut self, ui: &mut egui::Ui, busy: bool) {
         egui::CollapsingHeader::new("Quality and advanced settings").show(ui, |ui| {
             ui.add_enabled_ui(!busy, |ui| {
@@ -519,6 +576,7 @@ impl eframe::App for App {
                 ui.separator();
                 self.advanced_ui(ui, busy);
                 ui.separator();
+                self.update_ui(ui);
                 ui.horizontal(|ui| {
                     let doctor_running = self.doctor.as_mut().is_some_and(|j| j.poll().is_none());
                     if ui.add_enabled(!doctor_running, egui::Button::new("Check this PC"))

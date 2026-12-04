@@ -100,6 +100,8 @@ jobs:
           $devices = (& ffbundle\ffmpeg.exe -hide_banner -devices 2>&1) -join "`n"
           if ($protocols -notmatch '(?m)^\s*srt\s*$') { throw "ffmpeg build lacks SRT" }
           if ($devices -notmatch 'gdigrab') { throw "ffmpeg build lacks gdigrab" }
+          $encoders = (& ffbundle\ffmpeg.exe -hide_banner -encoders 2>&1) -join "`n"
+          if ($encoders -notmatch '(?m)^\s*A\S*\s+libopus\s') { throw "ffmpeg build lacks libopus (sound)" }
           Compress-Archive ffbundle\* ffbundle.zip
           Get-ChildItem ffbundle, ffbundle.zip | Format-Table Name, Length
 
@@ -168,6 +170,10 @@ jobs:
           if ($len -lt 100000) { throw "recording too small" }
           if (-not (Select-String -Path rec.log -Pattern "direct path OPEN" -Quiet)) { throw "link never opened" }
           if ($rec.ExitCode -ne 0) { throw "record exited with $($rec.ExitCode)" }
+          $info = (& ffbundle\ffmpeg.exe -hide_banner -i e2e.mkv 2>&1) -join "`n"
+          $info -split "`n" | Where-Object { $_ -match 'Stream #' }
+          if ($info -notmatch 'Video: h264') { throw "no video in the recording" }
+          if ($info -notmatch 'Audio: opus') { throw "no sound (test beep) in the recording" }
 
       - name: Real screen capture + encoder pick (informational, runner has no GPU)
         continue-on-error: true
@@ -236,6 +242,8 @@ jobs:
           tr '\r' '\n' < rec.log | grep -v '^size='
           grep -q "direct path OPEN" rec.log
           size=$(stat -c %s e2e.mkv); echo "recorded $size bytes"; [ "$size" -gt 100000 ]
+          ffprobe -v error -show_entries stream=codec_name -of csv=p=0 e2e.mkv | tee streams.txt
+          grep -qx h264 streams.txt && grep -qx opus streams.txt   # picture and test beep
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: archcast-arch

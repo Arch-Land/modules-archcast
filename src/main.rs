@@ -5,11 +5,13 @@
 //!
 //! * `link`:   UDP hole punching + authenticated two-channel forwarder (see link.rs)
 //! * `media`:  capture, hardware/CPU encoding, playback via ffmpeg/ffplay (+ wf-recorder)
+//! * `audio`:  sharing the computer's sound (PulseAudio/PipeWire monitor, WASAPI loopback)
 //! * `config`: settings shared with the GUI, the shared key and what is derived from it
 //! * `proc`:   external tools and child processes
 //! * `update`: signed in-place updates from the GitHub Releases
 //! * `gui`:    egui front-end; it runs this same program as `connect --gui-child`
 
+mod audio;
 mod config;
 mod gui;
 mod link;
@@ -65,7 +67,8 @@ OPTIONS (default: from the settings file, which the GUI also uses):
   --monitor M       Linux: output name, e.g. DP-1 (hyprctl monitors)
                     Windows: monitor number, 0 = first
   --region WxH+X+Y  Windows: share only this rectangle of the desktop
-  --test-source     send a test pattern instead of the screen
+  --test-source     send a test pattern (and a beep) instead of the screen
+  --no-audio        share/connect: don't send my computer's sound (default: send it)
   --no-share / --no-view   connect: start with sharing / watching off
   --latency MS|auto video buffer for retransmissions (default auto: ~4x the measured round trip,
                     min 80 ms; set e.g. 400 if the video stutters on a bad connection)
@@ -187,6 +190,7 @@ fn parse(mode: Mode, args: &[String], mut s: Settings) -> Result<Run, String> {
             "--monitor" | "--output" => s.monitor = val(a)?,
             "--region" => s.region = val(a)?,
             "--test-source" => s.test_source = true,
+            "--no-audio" => s.audio = false,
             "--seconds" => r.seconds = Some(num(&val(a)?, a)?),
             "--out" => r.out = Some(val(a)?),
             "--gui-child" => r.gui_child = true,
@@ -269,6 +273,7 @@ fn run(r: Run) -> Result<(), String> {
         seconds: r.seconds,
         srt_pass: config::srt_passphrase(&s.key),
         record_to: r.out.clone().filter(|_| r.mode == Mode::Record),
+        audio: s.audio,
     };
     eprintln!(
         "[archcast] {VERSION}: {} with {peer_ip} (key check code {})",
@@ -454,6 +459,7 @@ fn doctor() -> Result<(), String> {
             Some(_) => eprintln!("[doctor] wf-recorder: ok"),
         }
     }
+    eprintln!("[doctor] {}", audio::report());
     if ok {
         let m = MediaOpts {
             fps: 30,
@@ -467,6 +473,7 @@ fn doctor() -> Result<(), String> {
             seconds: None,
             srt_pass: String::new(),
             record_to: None,
+            audio: true,
         };
         let report = media::encoder_report(&m);
         let best = report.iter().find(|(_, ok)| *ok).map(|(e, _)| e.label()).unwrap_or_default();
@@ -522,6 +529,12 @@ mod tests {
             assert!(e.unwrap_err().contains("key"));
         }
         assert!(parse(Mode::Share, &args(&["1.2.3.4", "--key", "short"]), base()).is_err());
+    }
+
+    #[test]
+    fn sound_is_on_unless_no_audio() {
+        assert!(parse(Mode::Connect, &args(&["1.2.3.4"]), base()).unwrap().s.audio);
+        assert!(!parse(Mode::Share, &args(&["1.2.3.4", "--no-audio"]), base()).unwrap().s.audio);
     }
 
     #[test]

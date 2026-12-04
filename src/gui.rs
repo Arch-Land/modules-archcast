@@ -170,6 +170,9 @@ struct App {
     s: Settings,
     saved: Settings,
     show_key: bool,
+    key_copied: bool,
+    confirm_key_replace: bool,
+    advanced_view: bool,
     session: Option<Session>,
     doctor: Option<Session>,
     updater: Option<Session>,
@@ -194,6 +197,9 @@ impl App {
             saved: s.clone(),
             s,
             show_key: false,
+            key_copied: false,
+            confirm_key_replace: false,
+            advanced_view: false,
             session: None,
             doctor: None,
             updater: None,
@@ -212,6 +218,19 @@ impl App {
                 Ok(_) => self.saved = self.s.clone(),
                 Err(e) => self.note(format!("[gui] could not save settings: {e}")),
             }
+        }
+    }
+
+    fn generate_key(&mut self) {
+        match config::new_key() {
+            Ok(k) => {
+                self.s.key = k;
+                self.show_key = true;
+                self.key_copied = false;
+                self.confirm_key_replace = false;
+                self.error = None;
+            }
+            Err(e) => self.error = Some(e.to_string()),
         }
     }
 
@@ -269,62 +288,97 @@ impl App {
     }
 
     fn connection_ui(&mut self, ui: &mut egui::Ui, busy: bool) {
-        ui.add_enabled_ui(!busy, |ui| {
-            egui::Grid::new("conn").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                ui.label("Friend's IP");
+        ui.group(|ui| {
+            ui.heading("Connect with a friend");
+            ui.label("Enter your friend's address and use the same shared key on both computers.");
+            ui.add_space(8.0);
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.label("Friend's IP address");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.s.peer)
-                        .hint_text("their public IP (or LAN / Tailscale IP)")
-                        .desired_width(f32::INFINITY),
+                        .hint_text("Public, local network, or Tailscale IP")
+                        .desired_width(ui.available_width()),
                 );
-                ui.end_row();
+                ui.add_space(8.0);
 
                 ui.label("Shared key");
-                ui.horizontal(|ui| {
-                    ui.add(
+                let changed = ui
+                    .add(
                         egui::TextEdit::singleline(&mut self.s.key)
                             .password(!self.show_key)
-                            .hint_text("paste the key you agreed on")
-                            .desired_width(250.0),
-                    );
-                    ui.checkbox(&mut self.show_key, "show");
-                    if ui.button("New key").on_hover_text("Make a new random key. Send it to your friend privately; agree on one key.").clicked() {
-                        match config::new_key() {
-                            Ok(k) => {
-                                self.s.key = k;
-                                self.show_key = true;
-                            }
-                            Err(e) => self.error = Some(e.to_string()),
+                            .hint_text("Paste the same key used by your friend")
+                            .desired_width(ui.available_width()),
+                    )
+                    .changed();
+                if changed {
+                    self.key_copied = false;
+                    self.confirm_key_replace = false;
+                }
+                let key_is_set = config::check_key(&self.s.key).is_ok();
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.show_key, "Show");
+                    let create_label = if key_is_set { "Replace key..." } else { "Create key" };
+                    let create_hint = if key_is_set {
+                        "Replacing this key disconnects you from anyone using the old key."
+                    } else {
+                        "Generate a random key to exchange privately with your friend."
+                    };
+                    if ui.button(create_label).on_hover_text(create_hint).clicked() {
+                        if key_is_set {
+                            self.confirm_key_replace = true;
+                        } else {
+                            self.generate_key();
                         }
                     }
-                    if ui.button("Copy").clicked() {
+                    let can_copy = config::check_key(&self.s.key).is_ok();
+                    if ui.add_enabled(can_copy, egui::Button::new("Copy")).clicked() {
                         ui.ctx().copy_text(self.s.key.trim().to_string());
+                        self.key_copied = true;
                     }
                 });
-                ui.end_row();
-
-                ui.label("");
-                match config::check_key(&self.s.key) {
-                    Ok(k) => {
-                        ui.horizontal(|ui| {
-                            ui.weak("check code:");
-                            ui.monospace(config::fingerprint(&k));
-                            ui.weak("(must be the same on your friend's PC)");
-                        });
-                    }
-                    Err(_) => {
-                        ui.weak("Each of you can click 'New key'; agree on ONE and both paste it here.");
-                    }
+                if self.confirm_key_replace {
+                    ui.colored_label(
+                        AMBER,
+                        "Your friend must use the new key too. Replace the current shared key?",
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Generate and replace").clicked() {
+                            self.generate_key();
+                        }
+                        if ui.button("Keep current key").clicked() {
+                            self.confirm_key_replace = false;
+                        }
+                    });
                 }
-                ui.end_row();
+                if self.key_copied {
+                    ui.small("Key copied. Share it only through a private, encrypted channel.");
+                }
+
+                ui.add_space(8.0);
+                ui.small("First time? Each person creates a key and sends it privately. Choose one key, enter it on both PCs, then compare the check codes below.");
+                if let Ok(k) = config::check_key(&self.s.key) {
+                    ui.horizontal(|ui| {
+                        ui.strong("Check code");
+                        ui.monospace(config::fingerprint(&k));
+                        ui.label("Ask your friend to compare; both codes must match.");
+                    });
+                } else {
+                    ui.small("The check code appears once you enter a valid shared key.");
+                }
             });
         });
     }
 
     fn toggles_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            let share_changed = ui.checkbox(&mut self.s.share, "Share my screen").changed();
-            let view_changed = ui.checkbox(&mut self.s.view, "Watch friend's screen").changed();
+            let share_changed = ui
+                .checkbox(&mut self.s.share, "Share my screen")
+                .on_hover_text("Your screen is only captured while your friend is watching.")
+                .changed();
+            let view_changed = ui
+                .checkbox(&mut self.s.view, "Watch friend's screen")
+                .on_hover_text("Their video opens in a separate window when they share.")
+                .changed();
             if let Some(sess) = self.session.as_mut().filter(|s| s.ended.is_none()) {
                 if share_changed {
                     sess.send(if self.s.share { "share on" } else { "share off" });
@@ -350,10 +404,10 @@ impl App {
                     }
             } else {
                 let problem = self.problem();
-                let b = ui.add_enabled(problem.is_none(), egui::Button::new("Connect").min_size([140.0, 30.0].into()));
+                let b = ui.add_enabled(problem.is_none(), egui::Button::new("Connect").min_size([180.0, 40.0].into()));
                 if let Some(p) = problem {
                     b.on_disabled_hover_text(p.clone());
-                    ui.weak(p);
+                    ui.weak(format!("To connect: {p}"));
                 } else if b.clicked() {
                     let ctx = ui.ctx().clone();
                     self.connect(&ctx);
@@ -364,7 +418,7 @@ impl App {
 
     fn status_ui(&mut self, ui: &mut egui::Ui) {
         let Some(sess) = self.session.as_mut() else {
-            ui.colored_label(egui::Color32::GRAY, "Not connected.");
+            ui.colored_label(egui::Color32::GRAY, "Not connected yet. Select Connect when you're ready.");
             return;
         };
         let ended = sess.poll();
@@ -376,7 +430,7 @@ impl App {
             if ok {
                 ui.colored_label(egui::Color32::GRAY, "Disconnected.");
             } else {
-                ui.colored_label(RED, "Stopped with an error (see the log below).");
+                ui.colored_label(RED, "Stopped with an error. Open Advanced view to see the diagnostics log.");
             }
             return;
         }
@@ -411,7 +465,7 @@ impl App {
             ui.label(match l.share.as_str() {
                 "streaming" => format!("sent to your friend ({})", l.encoder),
                 "waiting" => "will be sent when your friend watches".into(),
-                "error" => "capture failed (see log)".into(),
+                "error" => "capture failed (open Advanced view for details)".into(),
                 _ => "not shared".into(),
             });
             ui.end_row();
@@ -420,7 +474,7 @@ impl App {
                 "playing" => "open in its own window",
                 "waiting" => "opens when your friend shares",
                 "closed" => "window closed (tick 'Watch' to reopen)",
-                "error" => "could not open the player (see log)",
+                "error" => "could not open the player (open Advanced view for details)",
                 _ => "not watching",
             });
             ui.end_row();
@@ -462,7 +516,7 @@ impl App {
                     ui.colored_label(GREEN, "updated: close archcast and start it again");
                 }
                 "manual" => {
-                    ui.label("downloaded and verified: see the log for the install command");
+                    ui.label("downloaded and verified: open Advanced view for the install command");
                 }
                 "error" => {
                     ui.colored_label(RED, rest.to_string());
@@ -484,7 +538,9 @@ impl App {
     }
 
     fn advanced_ui(&mut self, ui: &mut egui::Ui, busy: bool) {
-        egui::CollapsingHeader::new("Quality and advanced settings").show(ui, |ui| {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.heading("Advanced settings");
+            ui.label("Defaults work well for most people. Change these only if you need to.");
             ui.add_enabled_ui(!busy, |ui| {
                 egui::Grid::new("adv").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                     ui.label("Video encoder");
@@ -555,57 +611,73 @@ impl eframe::App for App {
         ui.ctx().request_repaint_after(Duration::from_millis(500));
         let busy = self.running();
 
-        egui::Panel::bottom("log").resizable(true).default_size(190.0).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.strong("Log");
-                if ui.small_button("Clear").clicked() {
-                    self.log.lock().unwrap().clear();
-                }
-                if ui.small_button("Copy").clicked() {
-                    let all: Vec<String> = self.log.lock().unwrap().iter().cloned().collect();
-                    ui.ctx().copy_text(all.join("\n"));
-                }
+        if self.advanced_view {
+            egui::Panel::bottom("log").resizable(true).default_size(190.0).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong("Diagnostics log");
+                    if ui.small_button("Clear").clicked() {
+                        self.log.lock().unwrap().clear();
+                    }
+                    if ui.small_button("Copy").clicked() {
+                        let all: Vec<String> = self.log.lock().unwrap().iter().cloned().collect();
+                        ui.ctx().copy_text(all.join("\n"));
+                    }
+                });
+                egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+                    for l in self.log.lock().unwrap().iter() {
+                        ui.monospace(l);
+                    }
+                });
             });
-            egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
-                for l in self.log.lock().unwrap().iter() {
-                    ui.monospace(l);
-                }
-            });
-        });
+        }
 
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.heading("archcast");
-                    ui.weak("direct, encrypted screen sharing between two PCs");
+                    ui.vertical(|ui| {
+                        ui.heading("archcast");
+                        ui.weak("Private screen sharing between two computers");
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let text = if self.advanced_view { "Simple view" } else { "Advanced view" };
+                        if ui.selectable_label(self.advanced_view, text).clicked() {
+                            self.advanced_view = !self.advanced_view;
+                        }
+                    });
                 });
                 ui.separator();
                 self.connection_ui(ui, busy);
                 ui.add_space(4.0);
-                self.toggles_ui(ui);
+                ui.group(|ui| {
+                    ui.strong("When connected");
+                    ui.label("Choose what you and your friend want to do.");
+                    self.toggles_ui(ui);
+                });
                 ui.add_space(4.0);
                 self.connect_button(ui);
                 ui.separator();
                 self.status_ui(ui);
-                ui.separator();
-                self.advanced_ui(ui, busy);
-                ui.separator();
+                if self.advanced_view {
+                    ui.separator();
+                    self.advanced_ui(ui, busy);
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        let doctor_running = self.doctor.as_mut().is_some_and(|j| j.poll().is_none());
+                        if ui.add_enabled(!doctor_running, egui::Button::new("Check setup"))
+                            .on_hover_text("Checks ffmpeg, screen capture, and available video encoders")
+                            .clicked()
+                        {
+                            let ctx = ui.ctx().clone();
+                            self.doctor = Session::start(vec!["doctor".into()], "", self.log.clone(), ctx).ok();
+                        }
+                        ui.weak("Clock (UTC):");
+                        ui.monospace(clock());
+                        ui.weak("Your clocks should be within about 2 seconds.");
+                    });
+                }
                 self.update_ui(ui);
                 ui.horizontal(|ui| {
-                    let doctor_running = self.doctor.as_mut().is_some_and(|j| j.poll().is_none());
-                    if ui.add_enabled(!doctor_running, egui::Button::new("Check this PC"))
-                        .on_hover_text("Checks ffmpeg, screen capture and which GPU encoders work")
-                        .clicked()
-                    {
-                        let ctx = ui.ctx().clone();
-                        self.doctor = Session::start(vec!["doctor".into()], "", self.log.clone(), ctx).ok();
-                    }
-                    ui.weak("Clock (UTC):");
-                    ui.monospace(clock());
-                    ui.weak("must match your friend's within ~2 s");
-                });
-                ui.horizontal(|ui| {
-                    ui.hyperlink_to("Find my public IP", "https://ifconfig.me");
+                    ui.hyperlink_to("Find my public IP address", "https://ifconfig.me");
                     if cfg!(windows) && !crate::ffmpeg_shipped() && ui.button("Install ffmpeg (winget)").clicked() {
                         let r = Command::new("cmd")
                             .args(["/C", "start", "winget", "install", "-e", "--id", "Gyan.FFmpeg",

@@ -18,6 +18,7 @@ mod link;
 mod media;
 mod nat;
 mod proc;
+mod source;
 mod update;
 
 use config::Settings;
@@ -48,6 +49,7 @@ USAGE:
   archcast key set [KEY]           save the key my friend sent me (asks if KEY is omitted)
   archcast key show                show the saved key and its check code
   archcast doctor                  check tools, GPU encoders, clock
+  archcast sources                 list the monitors and windows I can share
   archcast nat-test [--port N]     test what my router does (can a direct connection work?)
   archcast update [--check]        install the newest release in place (signature-checked)
   archcast --version
@@ -66,8 +68,8 @@ OPTIONS (default: from the settings file, which the GUI also uses):
   --bitrate RATE    max video bitrate (default 4M)
   --max-width N     downscale if wider (default 1920)
   --encoder E       auto | cpu | nvenc | qsv | amf | vaapi (default auto: GPU if it works)
-  --monitor M       Linux: output name, e.g. DP-1 (hyprctl monitors)
-                    Windows: monitor number, 0 = first
+  --monitor S       what to share (see `archcast sources`): auto, monitor:NAME (Linux DP-1,
+                    Windows 0/1/...), window:ID, follow-cursor, follow-focus
   --region WxH+X+Y  Windows: share only this rectangle of the desktop
   --test-source     send a test pattern (and a beep) instead of the screen
   --no-audio        share/connect: don't send my computer's sound (default: send it)
@@ -131,6 +133,15 @@ fn main() -> ExitCode {
         }
         "doctor" => exit(doctor()),
         "nat-test" => exit(nat_test_cmd(rest)),
+        "sources" => {
+            for c in source::list() {
+                println!("{:<28} {}", c.spec, c.label);
+            }
+            if let Some(h) = source::permission_hint() {
+                eprintln!("\n{h}");
+            }
+            ExitCode::SUCCESS
+        }
         "key" => exit(key_cmd(rest)),
         "update" => exit(update_cmd(rest)),
         "connect" | "share" | "view" | "record" => {
@@ -191,7 +202,7 @@ fn parse(mode: Mode, args: &[String], mut s: Settings) -> Result<Run, String> {
             }
             "--max-width" => s.max_width = num(&val(a)?, a)?,
             "--encoder" => s.encoder = val(a)?,
-            "--monitor" | "--output" => s.monitor = val(a)?,
+            "--monitor" | "--output" | "--source" => s.monitor = val(a)?,
             "--region" => s.region = val(a)?,
             "--test-source" => s.test_source = true,
             "--no-audio" => s.audio = false,
@@ -347,6 +358,18 @@ fn gui_commands() -> mpsc::Receiver<(u8, bool)> {
                 "share off" => (FLAG_SHARE, false),
                 "view on" => (FLAG_VIEW, true),
                 "view off" => (FLAG_VIEW, false),
+                "share allow" => {
+                    media::set_consent(true);
+                    continue;
+                }
+                "share deny" => {
+                    media::set_consent(false);
+                    continue;
+                }
+                l if l.starts_with("source ") => {
+                    media::set_source(&l["source ".len()..]);
+                    continue;
+                }
                 _ => continue,
             };
             if tx.send(cmd).is_err() {

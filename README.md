@@ -116,7 +116,7 @@ Windows `--monitor 1` picks the second monitor, or `--region 1920x1080+1920+0` a
 |---|---|
 | `--encoder auto\|cpu\|nvenc\|qsv\|amf\|vaapi` | video encoder (default `auto`: the GPU if it works) |
 | `--fps 30` / `--bitrate 4M` / `--max-width 1920` | quality vs. upload bandwidth |
-| `--monitor M` / `--region WxH+X+Y` | which screen to share (see above) |
+| `--monitor S` | what to share: `auto`, `monitor:NAME` (Linux `DP-1`, Windows `0`, `1`...), `window:ID`, `follow-cursor` (the monitor the mouse is on) or `follow-focus` (the focused window). `archcast sources` lists them; the window has a picker that also works while connected |
 | `--latency auto` | video buffer for retransmissions: `auto` (default) = about 4x the measured round trip, min 80 ms; or a fixed number of ms, e.g. `400` if the video stutters |
 | `--port 7001` | base UDP port, same on both PCs (uses 7001-7008) |
 | `--test-source` | send a test pattern and a beep instead of the screen and sound (connectivity check; the white bar and the beep come together when in sync) |
@@ -127,6 +127,18 @@ Windows `--monitor 1` picks the second monitor, or `--region 1920x1080+1920+0` a
 Defaults come from the settings file, which the window also edits. `archcast --help` lists
 everything. `archcast doctor` (or **Check this PC** in the window) shows which tools and GPU
 encoders work, and whether your sound can be captured.
+
+### What you share, and permission
+
+- The window asks **"Share your screen?"** the first time your friend wants to watch, each time
+  you connect, showing exactly what they will see. Nothing is captured before you say yes.
+- **What to share** picker: a monitor, one window, *follow my mouse* or *follow the focused
+  window*. Switching while connected keeps the video going.
+- **Hyprland:** windows are captured as their area on screen, so the window must be on a visible
+  workspace (archcast tells you if it isn't). If Hyprland's permission system is on
+  (`ecosystem:enforce_permissions`), Hyprland asks whether `wf-recorder` may capture the screen:
+  answer Allow, or add `permission = /usr/bin/wf-recorder, screencopy, allow` to hyprland.conf.
+- **Windows** has no system prompt for screen capture: archcast's own question is the safeguard.
 
 ## Updating
 

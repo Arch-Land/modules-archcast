@@ -47,6 +47,7 @@ struct Live {
     view_closed: bool,
     update: String,
     rtt: String,
+    source: String,
 }
 
 struct Session {
@@ -143,6 +144,7 @@ fn pump_lines(mut r: Box<dyn Read + Send>, live: Arc<Mutex<Live>>, log: Arc<Mute
                     "encoder" => l.encoder = value.into(),
                     "update" => l.update = value.into(),
                     "rtt" => l.rtt = value.into(),
+                    "source" => l.source = value.into(),
                     _ => {}
                 }
                 continue;
@@ -179,6 +181,7 @@ struct App {
     updater: Option<Session>,
     log: Arc<Mutex<VecDeque<String>>>,
     error: Option<String>,
+    sources: Vec<crate::source::Choice>,
 }
 
 const ENCODERS: &[(&str, &str)] = if cfg!(windows) {
@@ -207,6 +210,7 @@ impl App {
             updater: None,
             log: Arc::new(Mutex::new(VecDeque::new())),
             error: None,
+            sources: Vec::new(),
         }
     }
 
@@ -397,11 +401,90 @@ impl App {
                 }
             }
         });
+        self.source_ui(ui);
         // takes effect at the next Connect (the sound is part of the stream's setup)
         let busy = self.running();
         ui.add_enabled(!busy, egui::Checkbox::new(&mut self.s.audio, "Share my computer's sound"))
             .on_hover_text("Send what you hear (all sound playing on this PC) with your screen")
             .on_disabled_hover_text("Disconnect to change this");
+    }
+
+    /// Picker: monitor / window / follow the mouse / follow the focus. Works while connected too.
+    fn source_ui(&mut self, ui: &mut egui::Ui) {
+        if self.sources.is_empty() {
+            self.sources = crate::source::list();
+        }
+        let current = crate::source::Source::parse(&self.s.monitor).to_string();
+        let label = self
+            .sources
+            .iter()
+            .find(|c| c.spec == current)
+            .map(|c| c.label.clone())
+            .unwrap_or_else(|| crate::source::describe(&self.s.monitor));
+        let mut picked: Option<String> = None;
+        ui.horizontal(|ui| {
+            ui.label("What to share:");
+            egui::ComboBox::from_id_salt("source").width(330.0).selected_text(label).show_ui(ui, |ui| {
+                for c in &self.sources {
+                    if ui.selectable_label(c.spec == current, &c.label).clicked() {
+                        picked = Some(c.spec.clone());
+                    }
+                }
+            });
+            if ui.small_button("Refresh").on_hover_text("List the monitors and open windows again").clicked() {
+                self.sources = crate::source::list();
+            }
+        });
+        if let Some(spec) = picked {
+            self.s.monitor = if spec == "auto" { String::new() } else { spec.clone() };
+            if let Some(sess) = self.session.as_mut().filter(|s| s.ended.is_none()) {
+                sess.send(&format!("source {spec}"));
+            }
+        }
+    }
+
+    /// Asked once per connection, before anything of this screen is sent.
+    fn consent_ui(&mut self, ctx: &egui::Context) {
+        let asking = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.ended.is_none() && s.live.lock().unwrap().share == "ask");
+        if !asking {
+            return;
+        }
+        let what = crate::source::describe(&self.s.monitor);
+        let mut answer: Option<bool> = None;
+        egui::Window::new("Share your screen?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label("Your friend wants to watch your screen.");
+                ui.label(format!("They will see: {what}"));
+                if self.s.audio {
+                    ui.label("and hear the sound playing on this computer.");
+                }
+                ui.add_space(6.0);
+                self.source_ui(ui);
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Share").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Don't share").clicked() {
+                        answer = Some(false);
+                    }
+                });
+                ui.weak("You can stop any time by unticking 'Share my screen'.");
+            });
+        if let Some(yes) = answer
+            && let Some(sess) = self.session.as_mut() {
+                sess.send(if yes { "share allow" } else { "share deny" });
+                sess.live.lock().unwrap().share = if yes { "waiting".into() } else { "off".into() };
+                if !yes {
+                    self.s.share = false;
+                }
+            }
     }
 
     fn connect_button(&mut self, ui: &mut egui::Ui) {
@@ -476,9 +559,11 @@ impl App {
             }
             ui.label("Your screen");
             ui.label(match l.share.as_str() {
+                "streaming" if !l.source.is_empty() => format!("sent to your friend: {} ({})", l.source, l.encoder),
                 "streaming" => format!("sent to your friend ({})", l.encoder),
+                "ask" => "your friend wants to watch: answer the question".into(),
                 "waiting" => "will be sent when your friend watches".into(),
-                "error" => "capture failed (open Advanced view for details)".into(),
+                "error" => "cannot capture what you picked (see Advanced view): pick something else".into(),
                 _ => "not shared".into(),
             });
             ui.end_row();
@@ -574,13 +659,6 @@ impl App {
                     ui.label("Max width");
                     ui.add(egui::DragValue::new(&mut self.s.max_width).range(640..=3840).suffix(" px"));
                     ui.end_row();
-                    ui.label("Monitor");
-                    if cfg!(windows) {
-                        ui.add(egui::TextEdit::singleline(&mut self.s.monitor).hint_text("0 = first monitor, 1 = second...").desired_width(200.0));
-                    } else {
-                        ui.add(egui::TextEdit::singleline(&mut self.s.monitor).hint_text("e.g. DP-1 (hyprctl monitors)").desired_width(200.0));
-                    }
-                    ui.end_row();
                     if cfg!(windows) {
                         ui.label("Region");
                         ui.add(egui::TextEdit::singleline(&mut self.s.region).hint_text("optional: 1920x1080+0+0").desired_width(200.0));
@@ -650,6 +728,8 @@ impl eframe::App for App {
             });
         }
 
+        let ctx = ui.ctx().clone();
+        self.consent_ui(&ctx);
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.horizontal(|ui| {

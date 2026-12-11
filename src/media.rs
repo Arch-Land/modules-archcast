@@ -15,6 +15,8 @@
 use crate::audio;
 use crate::link::{FLAG_SHARE, FLAG_STREAMING, FLAG_VIEW, Link};
 use crate::proc::{self, Graceful, Proc, event, hidden_cmd, nap, stopping, tool};
+use crate::source::{self, Source, Target};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::io::{self, Read, Write};
 use std::process::{ChildStdin, Stdio};
 use std::sync::{Arc, Mutex};
@@ -262,7 +264,7 @@ fn lavfi_probe_input() -> Vec<String> {
 /// Picks the first working encoder for this capture (tests the real pipeline on Windows).
 pub fn pick_encoder(m: &MediaOpts, cap: &Capture) -> Enc {
     let (input, pre) = match cap {
-        Capture::Wayland => (lavfi_probe_input(), String::new()),
+        Capture::Wayland(..) => (lavfi_probe_input(), String::new()),
         c => c.input(m),
     };
     for enc in candidates(&m.encoder) {
@@ -296,8 +298,10 @@ pub enum Capture {
     Gdi(Option<(String, String, String)>),
     /// Windows Desktop Duplication (GPU), monitor index.
     Dda(u32),
-    /// Linux wlroots via wf-recorder.
-    Wayland,
+    /// Windows: one window by gdigrab input spec (hwnd=0x... or title=...).
+    GdiWindow(String),
+    /// Linux wlroots via wf-recorder: output name (-o) and/or geometry "X,Y WxH" (-g).
+    Wayland(Option<String>, Option<String>),
 }
 
 impl Capture {
@@ -307,7 +311,12 @@ impl Capture {
             Capture::Gdi(None) => "whole desktop (GDI)".into(),
             Capture::Gdi(Some((sz, x, y))) => format!("region {sz}+{x}+{y} (GDI)"),
             Capture::Dda(i) => format!("monitor {i} (Desktop Duplication, GPU)"),
-            Capture::Wayland => "Wayland screen (wf-recorder)".into(),
+            Capture::GdiWindow(w) => format!("window {w} (GDI)"),
+            Capture::Wayland(o, g) => match (o, g) {
+                (_, Some(g)) => format!("area {g} (wf-recorder)"),
+                (Some(o), None) => format!("monitor {o} (wf-recorder)"),
+                (None, None) => "the screen (wf-recorder)".into(),
+            },
         }
     }
 
@@ -344,7 +353,8 @@ impl Capture {
                 s(&["-f", "lavfi", "-i", &format!("ddagrab=output_idx={i}:framerate={fps}:draw_mouse=1")]),
                 "hwdownload,format=bgra,".into(),
             ),
-            Capture::Wayland => (vec![], String::new()),
+            Capture::GdiWindow(w) => (s(&["-f", "gdigrab", "-draw_mouse", "1", "-framerate", &fps, "-i", w]), String::new()),
+            Capture::Wayland(..) => (vec![], String::new()),
         }
     }
 }
@@ -362,12 +372,36 @@ pub fn parse_region(r: &str) -> Option<(String, String, String)> {
     Some((size.to_string(), x.to_string(), y.to_string()))
 }
 
-pub fn pick_capture(m: &MediaOpts) -> Capture {
+/// The source the share loop uses now: the GUI can change it while connected ("source SPEC").
+static SOURCE: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn set_source(spec: &str) {
+    *SOURCE.lock().unwrap() = Some(spec.trim().to_string());
+}
+
+fn current_source(m: &MediaOpts) -> Source {
+    let spec = SOURCE.lock().unwrap().clone().or_else(|| m.monitor.clone()).unwrap_or_default();
+    Source::parse(&spec)
+}
+
+/// GUI: did the user allow sharing for this connection? 0 = not asked yet, 1 = yes, 2 = no.
+static CONSENT: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_consent(allow: bool) {
+    CONSENT.store(if allow { 1 } else { 2 }, Ordering::SeqCst);
+}
+
+/// Turns a concrete target into an ffmpeg/wf-recorder capture.
+pub fn pick_capture(m: &MediaOpts, target: &Target) -> Capture {
     if m.test_source {
         return Capture::Test;
     }
     if !cfg!(windows) {
-        return Capture::Wayland;
+        return match target {
+            Target::Region { x, y, w, h } => Capture::Wayland(None, Some(format!("{x},{y} {w}x{h}"))),
+            Target::Output(o) => Capture::Wayland(o.clone(), None),
+            _ => Capture::Wayland(None, None),
+        };
     }
     if let Some(r) = &m.region {
         if let Some(reg) = parse_region(r) {
@@ -375,15 +409,29 @@ pub fn pick_capture(m: &MediaOpts) -> Capture {
         }
         eprintln!("[share] ignoring region '{r}' (expected e.g. 1920x1080+0+0)");
     }
-    let idx = m.monitor.as_deref().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
-    let probe = s(&["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
-                    &format!("ddagrab=output_idx={idx}:framerate=5"),
-                    "-frames:v", "2", "-vf", "hwdownload,format=bgra", "-f", "null", "-"]);
-    if proc::run_capture("ffmpeg", &probe, Duration::from_secs(15)).is_some_and(|(ok, _)| ok) {
-        Capture::Dda(idx)
-    } else {
-        eprintln!("[share] GPU screen capture (Desktop Duplication) unavailable, using GDI capture");
-        Capture::Gdi(None)
+    match target {
+        Target::Region { x, y, w, h } => Capture::Gdi(Some((format!("{w}x{h}"), x.to_string(), y.to_string()))),
+        Target::Window { hwnd, title } => {
+            // newer ffmpeg captures a window by handle (survives title changes); older by title
+            let by_hwnd = format!("hwnd={hwnd}");
+            let probe = s(&["-hide_banner", "-loglevel", "error", "-f", "gdigrab", "-i", &by_hwnd, "-frames:v", "1", "-f", "null", "-"]);
+            if proc::run_capture("ffmpeg", &probe, Duration::from_secs(10)).is_some_and(|(ok, _)| ok) {
+                Capture::GdiWindow(by_hwnd)
+            } else {
+                Capture::GdiWindow(format!("title={title}"))
+            }
+        }
+        _ => {
+            let probe = s(&["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                            "ddagrab=output_idx=0:framerate=5",
+                            "-frames:v", "2", "-vf", "hwdownload,format=bgra", "-f", "null", "-"]);
+            if proc::run_capture("ffmpeg", &probe, Duration::from_secs(15)).is_some_and(|(ok, _)| ok) {
+                Capture::Dda(0)
+            } else {
+                eprintln!("[share] GPU screen capture (Desktop Duplication) unavailable, using GDI capture");
+                Capture::Gdi(None)
+            }
+        }
     }
 }
 
@@ -394,20 +442,28 @@ pub fn pick_capture(m: &MediaOpts) -> Capture {
 /// Long-lived wf-recorder whose MPEG-TS output is relayed into the current per-viewer ffmpeg.
 struct Wayland {
     rec: Proc,
+    cap: Capture,
     sink: Arc<Mutex<Option<ChildStdin>>>,
     enc: Enc,
 }
 
 impl Wayland {
-    fn start(m: &MediaOpts, enc: &Enc) -> io::Result<Wayland> {
+    fn start(m: &MediaOpts, enc: &Enc, cap: &Capture) -> io::Result<Wayland> {
         let mut a = s(&["-y", "-D", "-r", &m.fps.to_string()]);
-        if let Some(out) = m.monitor.as_deref().filter(|o| !o.trim().is_empty()) {
-            a.extend(["-o".into(), out.trim().to_string()]);
+        if let Capture::Wayland(out, geometry) = cap {
+            if let Some(o) = out {
+                a.extend(["-o".into(), o.clone()]);
+            }
+            if let Some(g) = geometry {
+                a.extend(["-g".into(), g.clone()]);
+            }
         }
         a.extend(enc.wf_args(m));
         a.extend(s(&["-m", "mpegts", "-f", "/dev/stdout"]));
         debug_cmd("wf-recorder", &a);
-        eprintln!("[share] Hyprland asks ONCE for screen capture: choose 'Allow until the app exits'.");
+        if let Some(h) = source::permission_hint() {
+            eprintln!("[share] {h}");
+        }
         let mut rec = Proc::spawn(hidden_cmd(tool("wf-recorder"))
                 .args(&a)
                 .stdin(Stdio::null()) // never block on its interactive output picker
@@ -431,7 +487,7 @@ impl Wayland {
                     }
             }
         });
-        Ok(Wayland { rec, sink, enc: enc.clone() })
+        Ok(Wayland { rec, cap: cap.clone(), sink, enc: enc.clone() })
     }
 }
 
@@ -444,16 +500,17 @@ fn spawn_stream(link: &Link, m: &MediaOpts, cap: &Capture, enc: &Enc, wl: &mut O
     // no muxer delay/preload: packets go out as soon as they are encoded
     let out = s(&["-f", "mpegts", "-muxdelay", "0", "-muxpreload", "0", "-flush_packets", "1"]);
     let url = share_url(link, m);
-    if *cap == Capture::Wayland {
-        if wl.as_mut().is_some_and(|w| w.rec.try_wait().is_some() || w.enc != *enc) {
+    if matches!(cap, Capture::Wayland(..)) {
+        if wl.as_mut().is_some_and(|w| w.rec.try_wait().is_some() || w.enc != *enc || w.cap != *cap) {
             *wl = None;
         }
         if wl.is_none() {
-            *wl = Some(Wayland::start(m, enc)?);
+            *wl = Some(Wayland::start(m, enc, cap)?);
         }
         let w = wl.as_ref().expect("just started");
         let mut a = s(&["-hide_banner", "-loglevel", "warning", "-stats", "-stats_period", "2",
-                        "-fflags", "nobuffer", "-probesize", PROBESIZE, "-analyzeduration", ANALYZE_US]);
+                        // no `-fflags nobuffer` here: with stream copy it can drop everything
+                        "-probesize", PROBESIZE, "-analyzeduration", ANALYZE_US]);
         match av {
             Some(x) => {
                 a.extend(x.video_input_opts(wayland_video_lag(m)));
@@ -509,7 +566,8 @@ fn start_audio(src: Option<&audio::Source>) -> Option<audio::Live> {
 
 /// Runs until stop: streams whenever I share and the friend watches.
 pub fn share_loop(link: &Link, m: &MediaOpts) {
-    let mut setup: Option<(Capture, Enc, Option<audio::Source>)> = None;
+    let mut setup: Option<(Enc, Option<audio::Source>)> = None;
+    let mut last_problem = String::new();
     let mut wl: Option<Wayland> = None;
     let mut deadline: Option<Instant> = None;
     let mut last_state = "";
@@ -537,15 +595,54 @@ pub fn share_loop(link: &Link, m: &MediaOpts) {
             link.wait_change(Duration::from_millis(500));
             continue;
         }
-        let (cap, enc, sound) = setup.get_or_insert_with(|| {
-            eprintln!("[share] preparing capture and encoder...");
-            let cap = pick_capture(m);
+        // GUI: nothing leaves this PC until the user says yes (once per connection)
+        if proc::gui_child() && !m.test_source {
+            match CONSENT.load(Ordering::SeqCst) {
+                1 => {}
+                2 => {
+                    link.set_flag(FLAG_SHARE, false);
+                    eprintln!("[share] you declined: your screen is not shared");
+                    CONSENT.store(0, Ordering::SeqCst);
+                    continue;
+                }
+                _ => {
+                    state("ask");
+                    link.wait_change(Duration::from_millis(300));
+                    continue;
+                }
+            }
+        }
+        let src = current_source(m);
+        let target = if m.test_source {
+            Ok(Target::Primary)
+        } else {
+            source::resolve(&src)
+        };
+        let mut target = match target {
+            Ok(t) => t,
+            Err(e) => {
+                if e != last_problem {
+                    eprintln!("[share] cannot share {src}: {e}");
+                    last_problem = e;
+                }
+                state("error");
+                if nap(Duration::from_secs(1)) {
+                    break;
+                }
+                continue;
+            }
+        };
+        last_problem.clear();
+        let cap = pick_capture(m, &target);
+        let (enc, sound) = setup.get_or_insert_with(|| {
+            eprintln!("[share] preparing the encoder...");
             let enc = pick_encoder(m, &cap);
-            eprintln!("[share] capture: {}; encoder: {}", cap.label(), enc.label());
             event("encoder", &enc.label());
             let sound = audio::pick(m.audio, m.test_source);
-            (cap, enc, sound)
+            (enc, sound)
         });
+        eprintln!("[share] sharing {}; capture: {}; encoder: {}", target.label(), cap.label(), enc.label());
+        event("source", &target.label());
         if m.latency_ms == 0 {
             // automatic buffer: needs a round-trip measurement (normally there within ~1 s)
             let rtt = link.wait_rtt(Duration::from_secs(3));
@@ -556,7 +653,7 @@ pub fn share_loop(link: &Link, m: &MediaOpts) {
             );
         }
         let av = start_audio(sound.as_ref());
-        let mut p = match spawn_stream(link, m, cap, enc, &mut wl, av.as_ref()) {
+        let mut p = match spawn_stream(link, m, &cap, enc, &mut wl, av.as_ref()) {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("[share] cannot start capture: {e}{}", missing_hint(&e));
@@ -573,9 +670,40 @@ pub fn share_loop(link: &Link, m: &MediaOpts) {
         if deadline.is_none() {
             deadline = m.seconds.map(|s| Instant::now() + Duration::from_secs(s));
         }
+        let mut checked = Instant::now();
+        let mut moved = false;
         let exit = loop {
             if let Some(st) = p.try_wait() {
                 break Some(st);
+            }
+            // follow the mouse / focus / a moving window; a new source from the GUI
+            if checked.elapsed() >= Duration::from_millis(500) {
+                checked = Instant::now();
+                let now = current_source(m);
+                if !m.test_source && (now != src || now.is_dynamic())
+                    && let Ok(t) = source::resolve(&now)
+                    && t != target
+                {
+                    let new_cap = pick_capture(m, &t);
+                    // Linux: swap only wf-recorder; the relay ffmpeg and the friend's video keep going
+                    if let (Capture::Wayland(..), Some(old)) = (&new_cap, wl.take()) {
+                        let pipe = old.sink.lock().unwrap().take();
+                        drop(old);
+                        match Wayland::start(m, enc, &new_cap) {
+                            Ok(w) => {
+                                *w.sink.lock().unwrap() = pipe;
+                                wl = Some(w);
+                                eprintln!("[share] now sharing {}", t.label());
+                                event("source", &t.label());
+                                target = t;
+                                continue;
+                            }
+                            Err(e) => eprintln!("[share] cannot switch to {}: {e}", t.label()),
+                        }
+                    }
+                    moved = true;
+                    break None;
+                }
             }
             if wl.as_mut().is_some_and(|w| w.rec.try_wait().is_some()) {
                 break None; // wf-recorder died: handled below
@@ -588,10 +716,16 @@ pub fn share_loop(link: &Link, m: &MediaOpts) {
         };
         let ran = p.started.elapsed();
         p.stop();
+        if moved {
+            continue; // same session, new target: restart the capture right away
+        }
         link.set_flag(FLAG_STREAMING, false);
         let rec_died = wl.as_mut().and_then(|w| w.rec.try_wait());
         if let Some(st) = rec_died {
-            eprintln!("[share] wf-recorder exited ({st}). Denied the screen capture prompt, or wrong monitor name?");
+            eprintln!(
+                "[share] wf-recorder stopped ({st}): the screen capture was refused or the monitor is gone. {}",
+                source::permission_hint().unwrap_or_else(|| "Pick the screen again in archcast.".into())
+            );
             wl = None;
         }
         let failed = exit.is_some_and(|st| !st.success()) || rec_died.is_some();

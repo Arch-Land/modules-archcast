@@ -49,8 +49,10 @@ pub struct MediaOpts {
     pub srt_pass: String,
     /// `record`: output file instead of a video window.
     pub record_to: Option<String>,
-    /// Share: also send my computer's sound (see audio.rs).
+    /// Share: also send sound (see audio.rs).
     pub audio: bool,
+    /// Which sounds (sound.rs `audio_from`); empty = the computer's sound.
+    pub audio_from: String,
 }
 
 fn s(v: &[&str]) -> Vec<String> {
@@ -369,6 +371,8 @@ pub fn encoder_report(m: &MediaOpts) -> Vec<(Enc, bool)> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Capture {
     Test,
+    /// No picture (sound only): a small black frame, a few per second.
+    Blank,
     /// Windows GDI (CPU copy), optionally a region of the virtual desktop.
     Gdi(Option<(String, String, String)>),
     /// Windows Desktop Duplication (GPU), monitor index.
@@ -383,6 +387,7 @@ impl Capture {
     pub fn label(&self) -> String {
         match self {
             Capture::Test => "test pattern".into(),
+            Capture::Blank => "no picture".into(),
             Capture::Gdi(None) => "whole desktop (GDI)".into(),
             Capture::Gdi(Some((sz, x, y))) => format!("region {sz}+{x}+{y} (GDI)"),
             Capture::Dda(i) => format!("monitor {i} (Desktop Duplication, GPU)"),
@@ -416,6 +421,7 @@ impl Capture {
                 let flash = "drawbox=x=0:y=0:w=iw:h=ih/6:color=white:t=fill:enable='lt(mod(t,1),0.1)',";
                 (s(&["-f", "lavfi", "-i", &format!("testsrc2=size=1280x720:rate={fps},realtime")]), format!("{flash}{clock}"))
             }
+            Capture::Blank => (s(&["-f", "lavfi", "-i", "color=c=black:s=640x360:r=5"]), String::new()),
             Capture::Gdi(region) => {
                 let mut a = s(&["-f", "gdigrab", "-draw_mouse", "1", "-framerate", &fps]);
                 if let Some((size, x, y)) = region {
@@ -470,6 +476,9 @@ pub fn set_consent(allow: bool) {
 pub fn pick_capture(m: &MediaOpts, target: &Target) -> Capture {
     if m.test_source {
         return Capture::Test;
+    }
+    if *target == Target::Blank {
+        return Capture::Blank;
     }
     if !cfg!(windows) {
         return match target {
@@ -715,7 +724,7 @@ pub fn share_loop(link: &Link, m: &MediaOpts) {
             eprintln!("[share] preparing the encoder...");
             let enc = pick_encoder(m, &cap);
             event("encoder", &enc.label());
-            let sound = audio::pick(m.audio, m.test_source);
+            let sound = audio::pick(m.audio, m.test_source, &m.audio_from);
             (enc, sound)
         });
         eprintln!("[share] sharing {}; capture: {}; encoder: {}", target.label(), cap.label(), enc.label());

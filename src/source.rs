@@ -6,6 +6,7 @@
 //!   "window:ID"      Linux: Hyprland window address (0x...); Windows: window handle (0x...)
 //!   "follow-cursor"  whichever monitor the mouse is on (switches as it moves)
 //!   "follow-focus"   whichever window has the focus (switches as you click around!)
+//!   "none"           no picture: sound only (the friend sees a black picture)
 //!   "workspace:ID"   Linux (Hyprland): a workspace, on whichever monitor shows it
 //!   "app:NAME"       an application: its most recently used window (Linux: window class,
 //!                    Windows: program file name, e.g. firefox.exe)
@@ -26,6 +27,8 @@ pub enum Source {
     Window(String),
     FollowCursor,
     FollowFocus,
+    /// No picture (sound only).
+    Nothing,
     Workspace(String),
     App(String),
     Tab { app: String, title: String },
@@ -67,6 +70,7 @@ impl Source {
             "" | "auto" => Source::Auto,
             "follow-cursor" => Source::FollowCursor,
             "follow-focus" => Source::FollowFocus,
+            "none" => Source::Nothing,
             _ => match s.split_once(':') {
                 Some(("monitor", m)) => Source::Monitor(m.trim().into()),
                 Some(("window", w)) => Source::Window(w.trim().into()),
@@ -83,7 +87,7 @@ impl Source {
 
     /// Re-check this often while sharing (the target can move).
     pub fn is_dynamic(&self) -> bool {
-        !matches!(self, Source::Auto | Source::Monitor(_))
+        !matches!(self, Source::Auto | Source::Monitor(_) | Source::Nothing)
     }
 }
 
@@ -95,6 +99,7 @@ impl fmt::Display for Source {
             Source::Window(w) => write!(f, "window:{w}"),
             Source::FollowCursor => write!(f, "follow-cursor"),
             Source::FollowFocus => write!(f, "follow-focus"),
+            Source::Nothing => write!(f, "none"),
             Source::Workspace(w) => write!(f, "workspace:{w}"),
             Source::App(a) => write!(f, "app:{a}"),
             Source::Tab { app, title } => write!(f, "tab:{app}:{title}"),
@@ -112,6 +117,8 @@ pub enum Target {
     Region { x: i32, y: i32, w: u32, h: u32 },
     /// Windows: the primary monitor (GPU Desktop Duplication when available).
     Primary,
+    /// No picture: a black frame (sound only).
+    Blank,
     /// Windows: one window (gdigrab follows it when it moves).
     #[cfg_attr(not(windows), allow(dead_code))]
     Window { hwnd: String, title: String },
@@ -124,6 +131,7 @@ impl Target {
             Target::Output(None) => "the screen".into(),
             Target::Region { x, y, w, h } => format!("area {w}x{h} at {x},{y}"),
             Target::Primary => "primary monitor".into(),
+            Target::Blank => "no picture (sound only)".into(),
             Target::Window { title, .. } => format!("window \"{title}\""),
         }
     }
@@ -145,6 +153,7 @@ pub fn list() -> Vec<Choice> {
         spec: "follow-focus".into(),
         label: "Follow the focused window (shares whatever you click on!)".into(),
     });
+    v.push(Choice { spec: "none".into(), label: "No picture (sound only)".into() });
     v.extend(sys::workspaces().into_iter().map(|w| Choice { spec: format!("workspace:{}", w.id), label: w.label }));
     let wins = sys::windows();
     let mut apps: Vec<String> = Vec::new();
@@ -197,7 +206,10 @@ pub fn describe(spec: &str) -> String {
 }
 
 pub fn resolve(src: &Source) -> Result<Target, String> {
-    sys::resolve(src)
+    match src {
+        Source::Nothing => Ok(Target::Blank),
+        s => sys::resolve(s),
+    }
 }
 
 struct Item {
@@ -434,6 +446,7 @@ mod sys {
                 let w = v.iter().find(|w| &w.addr == addr).ok_or("that window was closed: pick another one")?;
                 window_target(w, &visible)
             }
+            Source::Nothing => Ok(Target::Blank),
             Source::Workspace(id) => {
                 let ms = monitors.ok_or("choosing a workspace needs Hyprland (hyprctl)")?;
                 let want: i64 = id.parse().map_err(|_| format!("workspace '{id}': use its number"))?;
@@ -657,6 +670,7 @@ mod sys {
                 let n = usize::from_str_radix(id.trim_start_matches("0x"), 16).map_err(|_| format!("bad window id '{id}'"))?;
                 window_target(n as HWND)
             }
+            Source::Nothing => Ok(Target::Blank),
             Source::Workspace(_) => Err("workspaces can only be shared on Linux (Hyprland)".into()),
             Source::App(exe) => {
                 let h = top_windows()
@@ -697,6 +711,7 @@ mod tests {
             ("window:0x55d0c0a1b2c0", Source::Window("0x55d0c0a1b2c0".into())),
             ("follow-cursor", Source::FollowCursor),
             ("follow-focus", Source::FollowFocus),
+            ("none", Source::Nothing),
             ("workspace:3", Source::Workspace("3".into())),
             ("app:firefox", Source::App("firefox".into())),
             ("app:chrome.exe", Source::App("chrome.exe".into())),

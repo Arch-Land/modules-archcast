@@ -53,6 +53,8 @@ pub enum Source {
     Loopback,
     /// Generated beep (test source).
     Tone,
+    /// Chosen sounds (apps, streams, the mic, the computer's sound), mixed (see sound.rs).
+    Picked(Vec<crate::sound::Pick>),
 }
 
 impl Source {
@@ -61,18 +63,22 @@ impl Source {
             Source::Pulse(s) => format!("system sound ({s})"),
             Source::Loopback => "system sound (Windows loopback)".into(),
             Source::Tone => "test beep".into(),
+            Source::Picked(v) => v.iter().map(crate::sound::Pick::label).collect::<Vec<_>>().join(" + "),
         }
     }
 }
 
 /// What to send as sound for this share, decided once per session. Logs why when none.
-pub fn pick(enabled: bool, test_source: bool) -> Option<Source> {
+pub fn pick(enabled: bool, test_source: bool, from: &str) -> Option<Source> {
     if !enabled {
         eprintln!("[share] sound: off (--no-audio)");
         return None;
     }
+    let picks = crate::sound::parse_list(from);
     let found = if test_source && std::env::var("ARCHCAST_TEST_AUDIO").as_deref() != Ok("system") {
         ffmpeg_has_opus().map(|_| Source::Tone)
+    } else if picks != [crate::sound::Pick::System] {
+        ffmpeg_has_opus().map(|_| Source::Picked(picks))
     } else {
         ffmpeg_has_opus().and_then(|_| system_source())
     };
@@ -175,9 +181,19 @@ impl Live {
         let cap = match src {
             Source::Tone => None,
             #[cfg(windows)]
-            Source::Loopback => Some(loopback::start().map_err(io::Error::other)?),
+            Source::Loopback => Some(loopback::start(false).map_err(io::Error::other)?),
             #[cfg(not(windows))]
             Source::Pulse(name) => Some(pulse::start(name)?),
+            #[cfg(not(windows))]
+            Source::Picked(v) => {
+                let mix = crate::sound::sys::Mix::start(v.clone()).map_err(io::Error::other)?;
+                let mut c = pulse::start(&mix.monitor)?;
+                let inner = std::mem::replace(&mut c._guard, Box::new(()));
+                c._guard = Box::new((inner, mix)); // the device goes away with the recording
+                Some(c)
+            }
+            #[cfg(windows)]
+            Source::Picked(v) => Some(picked_windows(v).map_err(io::Error::other)?),
             #[allow(unreachable_patterns)]
             _ => return Err(io::Error::other("this sound source is not available on this system")),
         };
@@ -220,6 +236,51 @@ impl Live {
         a.extend(OPUS.iter().map(|x| x.to_string()));
         a
     }
+}
+
+/// Windows: each chosen sound recorded on its own, mixed by archcast.
+#[cfg(windows)]
+fn picked_windows(v: &[crate::sound::Pick]) -> Result<Captured, String> {
+    use crate::sound::{Input, MIX_RATE, Mixer, Pick, sys};
+    let mut inputs = Vec::new();
+    let mut guards: Vec<Box<dyn Send>> = Vec::new();
+    let mut problems = Vec::new();
+    for p in v {
+        let r: Result<Vec<Captured>, String> = match p {
+            Pick::System => loopback::start(false).map(|c| vec![c]),
+            Pick::Mic => loopback::start(true).map(|c| vec![c]),
+            Pick::App(exe) => {
+                let roots = sys::roots(exe);
+                if roots.is_empty() {
+                    Err(format!("{exe} is not running"))
+                } else {
+                    roots
+                        .into_iter()
+                        .map(|pid| sys::app_capture(pid).map(|(queue, g)| Captured { rate: 48_000, channels: 2, queue, _guard: g }))
+                        .collect()
+                }
+            }
+            Pick::Stream { app, .. } => Err(format!("single streams of {app} can only be picked on Linux; pick the whole app")),
+        };
+        match r {
+            Ok(caps) => {
+                for c in caps {
+                    inputs.push(Input::new(c.rate, c.channels, c.queue.clone()));
+                    guards.push(Box::new(c));
+                }
+            }
+            Err(e) => problems.push(format!("{}: {e}", p.label())),
+        }
+    }
+    for e in &problems {
+        eprintln!("[share] sound: {e}");
+    }
+    if inputs.is_empty() {
+        return Err("none of the chosen sounds could be recorded".into());
+    }
+    let m = Mixer::start(inputs, guards);
+    let queue = m.queue.clone();
+    Ok(Captured { rate: MIX_RATE, channels: 2, queue, _guard: Box::new(m) })
 }
 
 fn secs(v: f64) -> String {
@@ -480,10 +541,21 @@ mod loopback {
         }
     }
 
-    fn device() -> Result<(cpal::Device, cpal::SupportedStreamConfig), String> {
-        let dev = cpal::default_host().default_output_device().ok_or("no default sound output device")?;
+    /// The default output (recorded as loopback), or with `mic` the default input.
+    fn device_for(mic: bool) -> Result<(cpal::Device, cpal::SupportedStreamConfig), String> {
+        let host = cpal::default_host();
+        if mic {
+            let dev = host.default_input_device().ok_or("no microphone")?;
+            let cfg = dev.default_input_config().map_err(|e| format!("microphone: {e}"))?;
+            return Ok((dev, cfg));
+        }
+        let dev = host.default_output_device().ok_or("no default sound output device")?;
         let cfg = dev.default_output_config().map_err(|e| format!("sound output device: {e}"))?;
         Ok((dev, cfg))
+    }
+
+    fn device() -> Result<(cpal::Device, cpal::SupportedStreamConfig), String> {
+        device_for(false)
     }
 
     /// Default output device and its mix format (checks loopback is possible at all).
@@ -516,13 +588,13 @@ mod loopback {
         .map_err(|e| format!("cannot record the sound output (loopback): {e}"))
     }
 
-    pub fn start() -> Result<Captured, String> {
+    pub fn start(mic: bool) -> Result<Captured, String> {
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let (q, stop2) = (queue.clone(), stop.clone());
         let thread = thread::spawn(move || {
-            let made = device().and_then(|(dev, cfg)| {
+            let made = device_for(mic).and_then(|(dev, cfg)| {
                 let sc = cfg.config();
                 let stream = match cfg.sample_format() {
                     SampleFormat::F32 => build::<f32>(&dev, &sc, q),

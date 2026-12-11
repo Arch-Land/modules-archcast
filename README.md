@@ -100,8 +100,18 @@ screen. Closing it stops watching.
 - When your friend wants to watch, archcast asks **"Share your screen?"** (each connection),
   showing exactly what they will see. Nothing is captured before you say yes, and only while they
   watch.
-- **What to share:** a monitor, one window, *follow my mouse* (the monitor the mouse is on) or
-  *follow the focused window*. Switching while connected keeps the video going.
+- **What to share:** a monitor, a workspace (Hyprland), an app (its newest window), one window,
+  a browser tab (Firefox, Chrome, Chromium, Edge, Brave, Vivaldi, Opera), *follow my mouse*,
+  *follow the focused window*, or **No picture** (sound only). Switching while connected keeps the
+  video going. A tab is found by its browser window title, so it is shared only while it is the tab
+  in front; whenever a chosen workspace, app, window or tab is not on screen, sharing **pauses**
+  (black) rather than showing something else. `archcast sources` lists them all.
+- **What to hear:** Settings → Sound lets you tick none, one or several: the whole PC, your
+  microphone, single apps, or single streams such as one browser tab's sound. They are mixed
+  together. Sound and picture are chosen separately, so you can share a tab's sound without its
+  picture or the reverse. `archcast sounds` lists them (`--audio-from "app:firefox|mic"`).
+  Linux uses a private PipeWire sink that is removed when sharing stops; Windows uses per-app
+  loopback (Windows 10 2004 or newer). No admin rights are needed.
 - **Hyprland:** windows are captured as their area on screen, so the window must be on a visible
   workspace (archcast tells you if it isn't). If Hyprland's permission system is on
   (`ecosystem:enforce_permissions`), allow wf-recorder when asked, or add

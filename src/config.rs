@@ -40,6 +40,8 @@ pub struct Settings {
     pub latency_ms: u32,
     /// Share my computer's sound (what I hear) along with the screen.
     pub audio: bool,
+    /// Which sounds to share (see sound.rs); empty = the computer's sound.
+    pub audio_from: String,
     /// Ask the router (UPnP) to forward the link's UDP ports while connected. Opt-in.
     pub upnp: bool,
     /// Window theme: dark | light | system.
@@ -77,6 +79,7 @@ impl Default for Settings {
             test_source: false,
             latency_ms: 0,
             audio: true,
+            audio_from: "system".into(),
             upnp: false,
             theme: "dark".into(),
             ui_scale: 100,
@@ -137,6 +140,7 @@ impl Settings {
                 "latency_ms" => s.latency_ms = v.parse().unwrap_or(s.latency_ms),
                 "settings_version" => version = v.parse().unwrap_or(1),
                 "audio" => s.audio = b,
+                "audio_from" => s.audio_from = crate::sound::to_text(&crate::sound::parse_list(&v)),
                 "upnp" => s.upnp = b,
                 "theme" if ["dark", "light", "system"].contains(&v.as_str()) => s.theme = v,
                 "ui_scale" => s.ui_scale = v.parse::<u32>().map(|x| x.clamp(70, 200)).unwrap_or(s.ui_scale),
@@ -159,7 +163,7 @@ impl Settings {
         format!(
             "# archcast settings (contains your shared key: keep this file private)\n\
              settings_version=2\npeer={}\nkey={}\nport={}\nshare={}\nview={}\nfps={}\nbitrate_mbit={}\nmax_width={}\n\
-             monitor={}\nregion={}\nencoder={}\ncodec={}\ntest_source={}\nlatency_ms={}\naudio={}\nupnp={}\n\
+             monitor={}\nregion={}\nencoder={}\ncodec={}\ntest_source={}\nlatency_ms={}\naudio={}\naudio_from={}\nupnp={}\n\
              theme={}\nui_scale={}\nchat_ttl={}\nclip_clear_s={}\ntime_sync={}\nlog_level={}\nlog_max={}\n",
             self.peer.trim(),
             self.key.trim(),
@@ -176,6 +180,7 @@ impl Settings {
             b(self.test_source),
             self.latency_ms,
             b(self.audio),
+            self.audio_from,
             b(self.upnp),
             self.theme,
             self.ui_scale,

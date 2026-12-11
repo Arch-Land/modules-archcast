@@ -71,6 +71,7 @@ fn opts(p: &Profile, encoder: &str) -> MediaOpts {
         srt_pass: String::new(),
         record_to: None,
         audio: false,
+        audio_from: String::new(),
     }
 }
 

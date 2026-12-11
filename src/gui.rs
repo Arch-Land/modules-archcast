@@ -470,6 +470,7 @@ struct App {
     link_mbit: Option<f64>,
     /// My hardware summary went to the friend on this connection.
     info_sent: bool,
+    sound_choices: Vec<crate::sound::Pick>,
 }
 
 impl App {
@@ -507,6 +508,7 @@ impl App {
             peer_caps: None,
             link_mbit: None,
             info_sent: false,
+            sound_choices: Vec::new(),
         }
     }
 
@@ -581,6 +583,9 @@ impl App {
         }
         if !s.audio {
             a.push("--no-audio".into());
+        }
+        if !s.audio_from.is_empty() {
+            a.extend(["--audio-from".into(), s.audio_from.clone()]);
         }
         if s.upnp {
             a.push("--upnp".into());
@@ -1068,17 +1073,69 @@ impl App {
             Tab::General => self.settings_general(ui),
             Tab::Connection => self.settings_connection(ui, busy),
             Tab::Video => self.settings_video(ui, busy),
-            Tab::Audio => {
-                card(ui, "Sound", |ui| {
-                    ui.add_enabled(!busy, egui::Checkbox::new(&mut self.s.audio, "Share my computer's sound with my screen"));
-                    hint(ui, "Sends everything playing on this PC (games, videos, calls), in sync with the picture (Opus).");
-                    if busy {
-                        hint(ui, "Disconnect to change this.");
-                    }
-                });
-            }
+            Tab::Audio => self.settings_sound(ui, busy),
             Tab::Security => self.settings_security(ui, busy),
             Tab::Logging => self.settings_logging(ui),
+        }
+    }
+
+    fn settings_sound(&mut self, ui: &mut egui::Ui, busy: bool) {
+        use crate::sound::{self, Pick};
+        let mut picked = if self.s.audio { sound::parse_list(&self.s.audio_from) } else { Vec::new() };
+        if self.sound_choices.is_empty() {
+            self.sound_choices = sound::choices();
+        }
+        let mut all = self.sound_choices.clone();
+        for p in &picked {
+            if !all.contains(p) {
+                all.push(p.clone());
+            }
+        }
+        let before = picked.clone();
+        card(ui, "Sounds to share", |ui| {
+            hint(ui, "Tick none, one or several. Each one is mixed into what your friend hears, in sync with the picture.");
+            ui.add_enabled_ui(!busy, |ui| {
+                let mut head = "";
+                for p in &all {
+                    let h = match p {
+                        Pick::System | Pick::Mic => "This PC",
+                        Pick::App(_) => "Apps",
+                        Pick::Stream { .. } => "Single streams (e.g. one browser tab)",
+                    };
+                    if h != head {
+                        ui.add_space(4.0);
+                        ui.strong(h);
+                        head = h;
+                    }
+                    let mut on = picked.contains(p);
+                    if ui.checkbox(&mut on, p.label()).changed() {
+                        if on {
+                            picked.push(p.clone());
+                        } else {
+                            picked.retain(|x| x != p);
+                        }
+                    }
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Refresh list").clicked() {
+                        self.sound_choices = sound::choices();
+                    }
+                    if ui.button("None").clicked() {
+                        picked.clear();
+                    }
+                });
+            });
+            hint(ui, "A tab's sound can be shared without its picture: pick another video source, or \"No picture\".");
+            if busy {
+                hint(ui, "Disconnect to change this.");
+            }
+        });
+        if picked != before {
+            self.s.audio = !picked.is_empty();
+            if self.s.audio {
+                self.s.audio_from = sound::to_text(&picked);
+            }
         }
     }
 

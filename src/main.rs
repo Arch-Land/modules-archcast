@@ -24,6 +24,7 @@ mod nat;
 mod perf;
 mod proc;
 mod seclog;
+mod sound;
 mod source;
 mod tailscale;
 mod timesync;
@@ -59,6 +60,7 @@ USAGE:
   archcast doctor                  check tools, GPU encoders, clock
   archcast check [PROFILE]         measure which quality profiles this PC can encode/decode
   archcast sources [--check SPEC]  list what can be shared (or test one choice now)
+  archcast sounds                  list the sounds I can share (for --audio-from)
   archcast clock                   compare this PC's clock with trusted HTTPS time
   archcast nat-test [--port N]     test what my router does (can a direct connection work?)
   archcast tailscale [status|setup|login]   check / install / log in to Tailscale
@@ -85,7 +87,9 @@ OPTIONS (default: from the settings file, which the GUI also uses):
                     follow-cursor, follow-focus
   --region WxH+X+Y  Windows: share only this rectangle of the desktop
   --test-source     send a test pattern (and a beep) instead of the screen
-  --no-audio        share/connect: don't send my computer's sound (default: send it)
+  --no-audio        share/connect: don't send sound (default: send it)
+  --audio-from L    which sounds, joined by |: system, mic, app:NAME, stream:APP:TITLE
+                    (default system = everything I hear; see `archcast sounds`)
   --no-share / --no-view   connect: start with sharing / watching off
   --no-time-check   don't compare my clock with GitHub's HTTPS time before connecting
   --upnp            ask my router (UPnP) to forward the UDP ports while connected
@@ -187,6 +191,12 @@ fn main() -> ExitCode {
                 Err(e) => exit(Err(format!("{spec}: {e}"))),
             }
         }
+        "sounds" => {
+            for p in sound::choices() {
+                println!("{:<40} {}", p.spec(), p.label());
+            }
+            ExitCode::SUCCESS
+        }
         "sources" => {
             for c in source::list() {
                 println!("{:<28} {}", c.spec, c.label);
@@ -268,6 +278,7 @@ fn parse(mode: Mode, args: &[String], mut s: Settings) -> Result<Run, String> {
             "--region" => s.region = val(a)?,
             "--test-source" => s.test_source = true,
             "--no-audio" => s.audio = false,
+            "--audio-from" => s.audio_from = crate::sound::to_text(&crate::sound::parse_list(&val(a)?)),
             "--upnp" => s.upnp = true,
             "--no-time-check" => s.time_sync = false,
             "--seconds" => r.seconds = Some(num(&val(a)?, a)?),
@@ -357,6 +368,7 @@ fn run(r: Run) -> Result<(), String> {
         srt_pass: config::srt_passphrase(&s.key),
         record_to: r.out.clone().filter(|_| r.mode == Mode::Record),
         audio: s.audio,
+        audio_from: s.audio_from.clone(),
     };
     eprintln!(
         "[archcast] {VERSION}: {} with {peer_ip} (key check code {})",
@@ -751,6 +763,7 @@ fn doctor() -> Result<(), String> {
             srt_pass: String::new(),
             record_to: None,
             audio: true,
+            audio_from: String::new(),
         };
         let report = media::encoder_report(&m);
         let best = report.iter().find(|(_, ok)| *ok).map(|(e, _)| e.label()).unwrap_or_default();

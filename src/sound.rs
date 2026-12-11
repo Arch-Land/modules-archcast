@@ -499,6 +499,7 @@ pub mod sys {
     }
 
     /// Records one process tree (48 kHz stereo float) into a queue.
+    #[allow(clippy::type_complexity)]
     pub fn app_capture(pid: u32) -> Result<(Arc<Mutex<VecDeque<f32>>>, Box<dyn Send>), String> {
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let stop = Arc::new(AtomicBool::new(false));

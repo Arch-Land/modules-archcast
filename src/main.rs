@@ -22,6 +22,8 @@ mod link;
 mod media;
 mod nat;
 mod perf;
+mod plugin;
+mod tailkey;
 mod proc;
 mod seclog;
 mod sound;
@@ -65,6 +67,10 @@ USAGE:
   archcast nat-test [--port N]     test what my router does (can a direct connection work?)
   archcast tailscale [status|setup|login]   check / install / log in to Tailscale
   archcast update [--check]        install the newest release in place (signature-checked)
+  archcast plugins [list|available|install NAME|enable NAME|disable NAME|remove NAME]
+                                   opt-in plugins, signed like updates (gamemode, tailscale)
+  archcast tailnet-key send IP | receive   tailscale plugin: make a new shared key with a
+                                   tailnet device (both compare the check code)
   archcast --version
 
   IP = my friend's public IP (or LAN/Tailscale IP). Omitted: the last one used.
@@ -84,7 +90,7 @@ OPTIONS (default: from the settings file, which the GUI also uses):
   --codec C         h264 | hevc | av1 (default h264; hevc/av1 need half the bitrate)
   --monitor S       what to share (see `archcast sources`): auto, monitor:NAME (Linux DP-1,
                     Windows 0/1/...), window:ID, workspace:N, app:NAME, tab:APP:TITLE,
-                    follow-cursor, follow-focus
+                    follow-cursor, follow-focus, none (sound only)
   --region WxH+X+Y  Windows: share only this rectangle of the desktop
   --test-source     send a test pattern (and a beep) instead of the screen
   --no-audio        share/connect: don't send sound (default: send it)
@@ -209,6 +215,8 @@ fn main() -> ExitCode {
         "tailscale" => exit(tailscale_cmd(rest)),
         "key" => exit(key_cmd(rest)),
         "update" => exit(update_cmd(rest)),
+        "plugins" | "plugin" => exit(plugin_cmd(rest)),
+        "tailnet-key" => exit(tailnet_key_cmd(rest)),
         "connect" | "share" | "view" | "record" => {
             let mode = match cmd.as_str() {
                 "connect" => Mode::Connect,
@@ -364,6 +372,7 @@ fn run(r: Run) -> Result<(), String> {
         codec: media::Codec::parse(&s.codec),
         test_source: s.test_source,
         latency_ms: s.latency_ms,
+        gamemode: plugin::has(&s.plugins, "gamemode"),
         seconds: r.seconds,
         srt_pass: config::srt_passphrase(&s.key),
         record_to: r.out.clone().filter(|_| r.mode == Mode::Record),
@@ -688,6 +697,80 @@ fn nat_test_cmd(args: &[String]) -> Result<(), String> {
     nat::test(port)
 }
 
+fn tailnet_key_cmd(rest: &[String]) -> Result<(), String> {
+    if !plugin::has(&Settings::load().plugins, "tailscale") {
+        return Err("this needs the tailscale plugin: `archcast plugin install tailscale`, then `archcast plugin enable tailscale`".into());
+    }
+    let gui = rest.iter().any(|a| a == "--gui-child");
+    let stdin = io::stdin();
+    let mut answers = stdin.lock();
+    let r = match rest.first().map(String::as_str) {
+        Some("send") => {
+            let ip = rest.get(1).ok_or("usage: archcast tailnet-key send TAILNET_IP")?;
+            tailkey::send(ip).and_then(|(k, name)| tailkey::confirm_and_save(&k, &name, ip, &mut answers))
+        }
+        Some("receive") => {
+            // the GUI cancels by closing our stdin; it answers the code question on the same stdin later
+            let stop = || false;
+            tailkey::receive(&stop).and_then(|(k, name, ip)| tailkey::confirm_and_save(&k, &name, &ip, &mut answers))
+        }
+        _ => Err("usage: archcast tailnet-key send TAILNET_IP | receive".into()),
+    };
+    if let Err(e) = &r && gui {
+        proc::event("tailkey", &format!("error {e}"));
+    }
+    r
+}
+
+fn plugin_cmd(rest: &[String]) -> Result<(), String> {
+    let from = rest.iter().position(|a| a == "--from").and_then(|i| rest.get(i + 1)).map(std::path::PathBuf::from);
+    let words: Vec<&str> = rest.iter().map(String::as_str).filter(|a| !a.starts_with("--") && Some(*a) != from.as_ref().and_then(|f| f.to_str())).collect();
+    let mut s = Settings::load();
+    match words.as_slice() {
+        [] | ["list"] => {
+            let on: Vec<&str> = s.plugins.split('|').collect();
+            let v = plugin::installed();
+            if v.is_empty() {
+                println!("no plugins installed (`archcast plugins available` lists them)");
+            }
+            for r in v {
+                match r {
+                    Ok(p) => println!("{:<12} {:<4} {}: {}", p.name, if on.contains(&p.name.as_str()) { "on" } else { "off" }, p.title, p.about),
+                    Err((n, e)) => println!("{n:<12} BAD  {e}"),
+                }
+            }
+            Ok(())
+        }
+        ["available"] => {
+            for n in plugin::available(from)? {
+                println!("{n}");
+            }
+            Ok(())
+        }
+        ["install", name] => {
+            let p = plugin::install(name, from)?;
+            println!("installed {} (signed with the archcast release key); it is OFF until you run `archcast plugin enable {}`", p.title, p.name);
+            Ok(())
+        }
+        ["enable" | "disable", name] => {
+            let on = words[0] == "enable";
+            if on && !plugin::installed().into_iter().flatten().any(|p| p.name == *name) {
+                return Err(format!("plugin \"{name}\" is not installed (or its signature is not valid)"));
+            }
+            s.plugins = plugin::toggle(&s.plugins, name, on);
+            s.save().map_err(|e| e.to_string())?;
+            println!("{name}: {}", if on { "on" } else { "off" });
+            Ok(())
+        }
+        ["remove", name] => {
+            plugin::remove(name)?;
+            s.plugins = plugin::toggle(&s.plugins, name, false);
+            s.save().map(|_| ()).map_err(|e| e.to_string())
+        }
+        _ => Err("usage: archcast plugins [list | available | install NAME | enable NAME | disable NAME | remove NAME] [--from DIR]".into()),
+    }
+}
+
 fn update_cmd(args: &[String]) -> Result<(), String> {
     let mut o = update::UpdateOpts { check_only: false, from: None };
     let mut it = args.iter();
@@ -759,6 +842,7 @@ fn doctor() -> Result<(), String> {
             codec: media::Codec::H264,
             test_source: false,
             latency_ms: 0,
+            gamemode: false,
             seconds: None,
             srt_pass: String::new(),
             record_to: None,

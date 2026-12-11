@@ -43,6 +43,8 @@ pub struct MediaOpts {
     pub test_source: bool,
     /// SRT buffer in ms; 0 = automatic from the measured round-trip time.
     pub latency_ms: u32,
+    /// "gamemode" plugin: smaller buffers and the fastest encoder settings (still encrypted).
+    pub gamemode: bool,
     /// Share: stop the whole program this many seconds after the first stream started.
     pub seconds: Option<u64>,
     /// Derived SRT passphrase (never the shared key itself).
@@ -92,8 +94,19 @@ pub fn srt_latency_ms(fixed: u32, rtt_ms: Option<u32>) -> u32 {
     }
 }
 
+/// Game mode: about 2.5 x RTT (min 40 ms, max 1 s): less delay, less room for resends.
+pub fn game_latency_ms(fixed: u32, rtt_ms: Option<u32>) -> u32 {
+    if fixed > 0 {
+        return fixed;
+    }
+    match rtt_ms {
+        Some(r) => (r * 5 / 2 + 10).clamp(40, 1000),
+        None => 120,
+    }
+}
+
 fn srt_params(m: &MediaOpts, link: &Link) -> String {
-    let lat = srt_latency_ms(m.latency_ms, link.rtt_ms());
+    let lat = if m.gamemode { game_latency_ms(m.latency_ms, link.rtt_ms()) } else { srt_latency_ms(m.latency_ms, link.rtt_ms()) };
     format!(
         "transtype=live&latency={}&pbkeylen=32&enforced_encryption=1&passphrase={}",
         lat as u64 * 1000,
@@ -217,7 +230,7 @@ impl Enc {
                 a.push(format!("{scale},format=nv12"));
                 a.extend(["-c:v".into(), name.into()]);
                 // a faster preset at very high frame rates / 4K keeps one frame's encode well under the frame time
-                let preset = if m.fps > 120 || m.max_width > 2560 { "p2" } else { "p4" };
+                let preset = if m.gamemode { "p1" } else if m.fps > 120 || m.max_width > 2560 { "p2" } else { "p4" };
                 a.extend(s(&["-preset", preset, "-tune", "ll", "-zerolatency", "1", "-rc", "cbr"]));
                 a.extend(["-b:v".into(), b.clone(), "-maxrate".into(), b, "-bufsize".into(), buf.clone()]);
             }
@@ -735,8 +748,11 @@ pub fn share_loop(link: &Link, m: &MediaOpts) {
             eprintln!(
                 "[share] round trip {} -> video buffer {} ms",
                 rtt.map(|r| format!("{r} ms")).unwrap_or_else(|| "unknown".into()),
-                srt_latency_ms(0, rtt)
+                if m.gamemode { game_latency_ms(0, rtt) } else { srt_latency_ms(0, rtt) }
             );
+            if m.gamemode {
+                eprintln!("[share] game mode: lowest delay (still end-to-end encrypted)");
+            }
         }
         let av = start_audio(sound.as_ref());
         let mut p = match spawn_stream(link, m, &cap, enc, &mut wl, av.as_ref()) {

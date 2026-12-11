@@ -21,6 +21,7 @@ window or from the command line. No accounts, no servers in the middle.
 - [What you share, and permission](#what-you-share-and-permission)
 - [Chat and secrets](#chat-and-secrets)
 - [Quality profiles and performance](#quality-profiles-and-performance)
+- [Plugins (opt-in)](#plugins-opt-in)
 - [Clocks](#clocks)
 - [Settings](#settings)
 - [Logs and privacy](#logs-and-privacy)
@@ -180,6 +181,35 @@ if this PC's clock is off, uses the corrected time **itself**. The system clock 
 so no admin rights are needed. While connected, both PCs compare clocks over the encrypted link;
 the Home page shows both. Turn it off in Settings > Connection, or `--no-time-check`;
 `archcast clock` checks on demand.
+
+## Plugins (opt-in)
+
+Settings → Plugins (or `archcast plugins`). Plugins switch on extra features that are off by
+default. A plugin is a small settings file, never code. It is published with each release, listed
+in the release's signed `SHA256SUMS.txt` and checked with the archcast release key, just like
+updates. The check runs again at every start, so a changed file is ignored. Plugins are installed
+for your user only (no admin) and stay **off until you tick them**. End-to-end encryption always
+stays on.
+
+- **gamemode:** lowest delay for games. The video buffer is about 2.5× the round trip (min 40 ms)
+  instead of 4×, and NVENC uses its fastest preset. On a bad connection, expect a little more
+  stutter.
+- **tailscale:** tailnet devices become contacts. Pick one next to the address field to connect.
+  **Send a new key** / **Receive a key** creates a fresh shared key with a tailnet device inside
+  archcast, so you never have to send the key through another app:
+  - The receiver listens on its own Tailscale address only (TCP 7099), for one exchange, at most
+    2 minutes, and answers only devices of its own tailnet.
+  - The two PCs run a new X25519 + ML-KEM-1024 exchange inside Tailscale's encrypted tunnel. The
+    key comes from both secrets and never crosses the network.
+  - You both compare the check code. Only when you confirm that it matches is the key saved,
+    together with the friend's address.
+  - Later connections use the normal archcast handshake with that key, with or without Tailscale.
+
+```
+archcast plugins available
+archcast plugin install gamemode
+archcast plugin enable gamemode
+```
 
 ## Settings
 

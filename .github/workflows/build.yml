@@ -338,6 +338,8 @@ jobs:
             echo "::error::tag ${{ github.ref_name }} does not match the built version $v"; exit 1
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          # opt-in plugins (settings files, no code): listed in the signed checksum list like the rest
+          for f in packaging/plugins/*.txt; do cp "$f" "dist/archcast-$v-plugin-$(basename "$f")"; done
           (cd dist && sha256sum archcast-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
       # `archcast update` installs only releases whose SHA256SUMS.txt carries a valid Ed25519

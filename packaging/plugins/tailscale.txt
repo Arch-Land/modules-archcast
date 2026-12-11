@@ -1,0 +1,5 @@
+archcast-plugin 1
+name=tailscale
+title=Tailscale contacts
+about=Lists the devices of your tailnet as contacts for one-click connecting, and can create a new shared key and hand it to a tailnet device inside archcast (you both confirm a check code). archcast's own encryption stays on inside Tailscale.
+features=tailscale

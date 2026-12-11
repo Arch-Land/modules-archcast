@@ -1,0 +1,5 @@
+archcast-plugin 1
+name=gamemode
+title=Game mode
+about=Lowest delay for games: smaller video buffer and the fastest encoder settings. End-to-end encryption stays on; slightly more stutter on a bad connection.
+features=gamemode

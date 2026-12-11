@@ -67,6 +67,8 @@ struct Live {
     speed: String,
     /// `archcast check` progress lines ("profile KEY ENC DEC LABEL", "caps HEX", ...).
     perf: Vec<String>,
+    /// How many `perf` lines arrived in total (for the progress display).
+    perf_done: usize,
     chat: ChatQueue,
 }
 
@@ -186,7 +188,10 @@ fn pump_lines(mut r: Box<dyn Read + Send>, live: Arc<Mutex<Live>>, log: Log, ctx
                     "peerclock" => l.peerclock = value.into(),
                     "peerinfo" if value.len() <= 4096 => l.peerinfo = value.into(),
                     "speed" => l.speed = value.into(),
-                    "perf" if l.perf.len() < 100 => l.perf.push(value.into()),
+                    "perf" if l.perf.len() < 100 => {
+                        l.perf.push(value.into());
+                        l.perf_done += 1;
+                    }
                     "chat" if l.chat.0.len() < 1000 => l.chat.0.push(Zeroizing::new(value.into())),
                     _ => {}
                 }
@@ -1331,7 +1336,7 @@ impl App {
                 }
                 if running {
                     ui.spinner();
-                    let done = self.perf_run.as_ref().map(|r| r.live.lock().unwrap().perf.len()).unwrap_or(0);
+                    let done = self.perf_run.as_ref().map(|r| r.live.lock().unwrap().perf_done).unwrap_or(0);
                     hint(ui, format!("Measuring… {done} of {} steps", perf::PROFILES.len() + 1));
                 }
                 let connected = self.live().is_some_and(|l| l.link == "open");

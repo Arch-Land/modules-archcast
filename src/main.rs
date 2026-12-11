@@ -151,10 +151,15 @@ fn main() -> ExitCode {
                 && perf::find(k).is_none() {
                 exit(Err(format!("unknown profile '{k}'. Profiles: {}", perf::PROFILES.iter().map(|p| p.key).collect::<Vec<_>>().join(", "))))
             } else {
+                proc::install_signal_handler();
                 if args.iter().any(|a| a == "--gui-child") {
                     proc::set_gui_child();
+                    // the window closed (stdin ends): stop measuring
+                    thread::spawn(|| {
+                        let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+                        proc::request_stop();
+                    });
                 }
-                proc::install_signal_handler();
                 let enc = Settings::load().encoder;
                 let caps = perf::check(only.as_deref(), &enc);
                 let me = caps.clone();

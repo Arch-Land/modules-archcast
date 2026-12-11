@@ -638,16 +638,23 @@ impl Chat {
         self.send_inner(K_TEXT, id, &body, true, out).then_some(id)
     }
 
-    pub fn send_secret(&mut self, label: &str, value: &[u8], ttl_s: u32, out: &mut Vec<Out>) -> Option<u64> {
+    /// The id the next message will get (read it before sending: the result of
+    /// [`Chat::send_secret`] carries no data from the secret, only whether it went out).
+    pub fn next_message_id(&self) -> u64 {
+        self.next_id + 1
+    }
+
+    /// Sends a secret with the id [`Chat::next_message_id`] gave; false: not sent.
+    pub fn send_secret(&mut self, label: &str, value: &[u8], ttl_s: u32, out: &mut Vec<Out>) -> bool {
         if value.is_empty() || value.len() > MAX_SECRET || label.len() > MAX_LABEL || !self.ready() {
-            return None;
+            return false;
         }
         let id = self.next();
         let mut body = Zeroizing::new(ttl_s.to_be_bytes().to_vec());
         body.extend((label.len() as u16).to_be_bytes());
         body.extend_from_slice(label.as_bytes());
         body.extend_from_slice(value);
-        self.send_inner(K_SECRET, id, &body, true, out).then_some(id)
+        self.send_inner(K_SECRET, id, &body, true, out)
     }
 
     /// Rotates now: both sides destroy the chat and the keys, new keys are made.
@@ -745,7 +752,8 @@ mod tests {
         assert_eq!(eb, vec![format!("text {id} friend 30 {}", hex(b"hello"))]);
         assert_eq!(ea, vec![format!("delivered {id}")]);
         let mut o = Vec::new();
-        let id = b.send_secret("wifi", b"pa55", 0, &mut o).unwrap();
+        let id = b.next_message_id();
+        assert!(b.send_secret("wifi", b"pa55", 0, &mut o));
         let (_, ea) = pump(&mut b, &mut a, o);
         assert_eq!(ea, vec![format!("secret {id} friend 0 {} {}", hex(b"wifi"), hex(b"pa55"))]);
     }

@@ -502,12 +502,13 @@ fn session_loop(link: &Link, key: &str, cmds: mpsc::Receiver<String>) {
                     let t = ttl(w.next());
                     let label = w.next().and_then(unhex).and_then(|b| String::from_utf8(b).ok());
                     let value = w.next().and_then(unhex).map(zeroize::Zeroizing::new);
-                    let id = match (&label, value) {
+                    let id = c.next_message_id();
+                    let sent = match (&label, value) {
                         (Some(l), Some(v)) => c.send_secret(l, &v, t, &mut out),
-                        _ => None,
+                        _ => false,
                     };
-                    match (id, label) {
-                        (Some(id), Some(l)) => Some(format!("mine secret {id} {t} {} {tag}", hex(l.as_bytes()))),
+                    match (sent, label) {
+                        (true, Some(l)) => Some(format!("mine secret {id} {t} {} {tag}", hex(l.as_bytes()))),
                         _ => {
                             proc::event("chat", &format!("unsent {tag}"));
                             None

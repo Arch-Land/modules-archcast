@@ -12,6 +12,9 @@
 //! * `gui`:    egui front-end; it runs this same program as `connect --gui-child`
 
 mod audio;
+mod chat;
+mod chatui;
+mod clipboard;
 mod config;
 mod gui;
 mod link;
@@ -306,12 +309,17 @@ fn run(r: Run) -> Result<(), String> {
     let port_map = (s.upnp && peer_ip.is_ipv4()).then(|| nat::PortMap::open(s.port, link::PORT_SLOTS, r.bind));
     let link = Link::start(LinkCfg { peer_ip, base_port: s.port, bind: r.bind, key: s.key.clone() }, flags)
         .map_err(|e| format!("cannot open the network link: {e}"))?;
-    let commands = r.gui_child.then(gui_commands);
+    let (chat_tx, chat_cmds) = mpsc::channel::<String>();
+    let commands = r.gui_child.then(|| gui_commands(chat_tx));
 
     let mut recorded = false;
     thread::scope(|sc| {
         let sharer = (share || r.gui_child).then(|| sc.spawn(|| media::share_loop(&link, &m)));
         let viewer = (view || r.gui_child).then(|| sc.spawn(|| media::view_loop(&link, &m)));
+        if r.gui_child {
+            let (link, key) = (&link, s.key.clone());
+            sc.spawn(move || chat_loop(link, &key, chat_cmds));
+        }
         // CLI: quit once there is nothing left to do (record finished, video window closed in
         // `view` mode). GUI child: until the GUI says stop.
         loop {
@@ -348,7 +356,7 @@ fn run(r: Run) -> Result<(), String> {
 
 /// GUI child: the GUI writes "share on|off" / "view on|off" lines to our stdin; closing stdin
 /// (Disconnect button, GUI exit or crash) stops everything.
-fn gui_commands() -> mpsc::Receiver<(u8, bool)> {
+fn gui_commands(chat: mpsc::Sender<String>) -> mpsc::Receiver<(u8, bool)> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         for line in io::stdin().lock().lines() {
@@ -366,6 +374,10 @@ fn gui_commands() -> mpsc::Receiver<(u8, bool)> {
                     media::set_consent(false);
                     continue;
                 }
+                l if l.starts_with("chat ") => {
+                    let _ = chat.send(l["chat ".len()..].to_string());
+                    continue;
+                }
                 l if l.starts_with("source ") => {
                     media::set_source(&l["source ".len()..]);
                     continue;
@@ -379,6 +391,73 @@ fn gui_commands() -> mpsc::Receiver<(u8, bool)> {
         proc::request_stop();
     });
     rx
+}
+
+/// GUI child: the end-to-end encrypted chat. Commands from the GUI (text is hex):
+/// `send <ttl> <hex>`, `secret <ttl> <hexlabel> <hexvalue>`, `rotate`, `ask-rotate`,
+/// `rotate-yes`, `rotate-no`. Reports `@chat ...` lines to the GUI only (never to a log).
+fn chat_loop(link: &Link, key: &str, cmds: mpsc::Receiver<String>) {
+    use chat::{Out, hex, unhex};
+    let rx = link.chat_rx();
+    let mut c = chat::Chat::new(key);
+    while !proc::stopping() {
+        let mut out = Vec::new();
+        let open = link.peer().open;
+        while let Ok(p) = rx.try_recv() {
+            c.on_packet(&p, &mut out);
+        }
+        while let Ok(cmd) = cmds.try_recv() {
+            let mut w = cmd.split(' ');
+            let ttl = |x: Option<&str>| x.and_then(|t| t.parse::<u32>().ok()).unwrap_or(0).min(7 * 86400);
+            let sent = match w.next() {
+                Some("send") => {
+                    let t = ttl(w.next());
+                    let text = w.next().and_then(unhex).and_then(|b| String::from_utf8(b).ok());
+                    text.and_then(|x| c.send_text(&x, t, &mut out).map(|id| format!("mine text {id} {t} {}", hex(x.as_bytes()))))
+                }
+                Some("secret") => {
+                    let t = ttl(w.next());
+                    let label = w.next().and_then(unhex).and_then(|b| String::from_utf8(b).ok());
+                    let value = w.next().and_then(unhex).map(zeroize::Zeroizing::new);
+                    match (label, value) {
+                        (Some(l), Some(v)) => c
+                            .send_secret(&l, &v, t, &mut out)
+                            .map(|id| format!("mine secret {id} {t} {} {}", hex(l.as_bytes()), hex(&v))),
+                        _ => None,
+                    }
+                }
+                Some("rotate") => {
+                    c.rotate(&mut out);
+                    Some(String::new())
+                }
+                Some("ask-rotate") => c.ask_rotation(&mut out).then(String::new),
+                Some("rotate-yes") => {
+                    c.answer_rotation(true, &mut out);
+                    Some(String::new())
+                }
+                Some("rotate-no") => {
+                    c.answer_rotation(false, &mut out);
+                    Some(String::new())
+                }
+                _ => Some(String::new()),
+            };
+            match sent {
+                Some(e) if !e.is_empty() => proc::event("chat", &e),
+                Some(_) => {}
+                None => proc::event("chat", "error not sent: the encrypted channel is not ready yet (or the message is too long)"),
+            }
+        }
+        if open {
+            c.tick(&mut out);
+        }
+        for o in out {
+            match o {
+                Out::Packet(p) => link.send_chat(&p),
+                Out::Event(e) => proc::event("chat", &e),
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

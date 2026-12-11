@@ -12,6 +12,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use zeroize::Zeroize;
 
 const LOG_LINES: usize = 500;
 const GREEN: egui::Color32 = egui::Color32::from_rgb(60, 180, 90);
@@ -48,6 +49,17 @@ struct Live {
     update: String,
     rtt: String,
     source: String,
+    chat: ChatQueue,
+}
+
+/// `@chat` lines not yet shown. Cloning `Live` (for the status view) leaves them behind.
+#[derive(Default)]
+struct ChatQueue(Vec<zeroize::Zeroizing<String>>);
+
+impl Clone for ChatQueue {
+    fn clone(&self) -> Self {
+        ChatQueue(Vec::new())
+    }
 }
 
 struct Session {
@@ -119,8 +131,8 @@ fn pump_lines(mut r: Box<dyn Read + Send>, live: Arc<Mutex<Live>>, log: Arc<Mute
                 line.push(b);
                 continue;
             }
-            let text = String::from_utf8_lossy(&line).trim().to_string();
-            line.clear();
+            let text = zeroize::Zeroizing::new(String::from_utf8_lossy(&line).trim().to_string());
+            line.zeroize(); // chat lines can carry secrets
             if text.is_empty() {
                 continue;
             }
@@ -145,16 +157,17 @@ fn pump_lines(mut r: Box<dyn Read + Send>, live: Arc<Mutex<Live>>, log: Arc<Mute
                     "update" => l.update = value.into(),
                     "rtt" => l.rtt = value.into(),
                     "source" => l.source = value.into(),
+                    "chat" if l.chat.0.len() < 1000 => l.chat.0.push(zeroize::Zeroizing::new(value.into())),
                     _ => {}
                 }
                 continue;
             }
             if text.starts_with("frame=") || text.starts_with("size=") {
-                live.lock().unwrap().progress = text;
+                live.lock().unwrap().progress = text.to_string();
                 continue;
             }
             let mut l = log.lock().unwrap();
-            l.push_back(text);
+            l.push_back(text.to_string());
             while l.len() > LOG_LINES {
                 l.pop_front();
             }
@@ -182,6 +195,7 @@ struct App {
     log: Arc<Mutex<VecDeque<String>>>,
     error: Option<String>,
     sources: Vec<crate::source::Choice>,
+    chat: crate::chatui::ChatUi,
 }
 
 const ENCODERS: &[(&str, &str)] = if cfg!(windows) {
@@ -211,6 +225,7 @@ impl App {
             log: Arc::new(Mutex::new(VecDeque::new())),
             error: None,
             sources: Vec::new(),
+            chat: Default::default(),
         }
     }
 
@@ -487,6 +502,25 @@ impl App {
             }
     }
 
+    /// The chat lives as long as the connection; it is wiped when it ends.
+    fn chat_panel(&mut self, ui: &mut egui::Ui, busy: bool) {
+        let Some(sess) = self.session.as_mut().filter(|_| busy) else {
+            self.chat.reset();
+            return;
+        };
+        let (events, open) = {
+            let mut l = sess.live.lock().unwrap();
+            (std::mem::take(&mut l.chat.0), l.link == "open")
+        };
+        for e in events {
+            self.chat.feed(&e);
+        }
+        egui::Panel::right("chat").resizable(true).default_size(340.0).show(ui, |ui| {
+            let mut send = |line: &str| sess.send(&zeroize::Zeroizing::new(format!("chat {line}")));
+            self.chat.ui(ui, open, &mut send);
+        });
+    }
+
     fn connect_button(&mut self, ui: &mut egui::Ui) {
         let running = self.running();
         let stopping = self.session.as_ref().is_some_and(|s| s.stopping && s.ended.is_none());
@@ -730,6 +764,7 @@ impl eframe::App for App {
 
         let ctx = ui.ctx().clone();
         self.consent_ui(&ctx);
+        self.chat_panel(ui, busy);
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.horizontal(|ui| {

@@ -140,6 +140,33 @@ encoders work, and whether your sound can be captured.
   answer Allow, or add `permission = /usr/bin/wf-recorder, screencopy, allow` to hyprland.conf.
 - **Windows** has no system prompt for screen capture: archcast's own question is the safeguard.
 
+## Chat and sharing secrets
+
+While you are connected, the window shows a **chat** panel on the right. Your friend needs
+archcast 0.5 or newer.
+
+- **Encryption.** Each side makes fresh keys and combines two key exchanges: classic X25519
+  and post-quantum ML-KEM-768. Breaking the chat takes breaking both. The exchange is
+  authenticated with your shared key. Messages use ChaCha20-Poly1305 and are never written
+  to disk or to the log.
+- **Safety code.** Both windows show the same short code. If the codes differ, disconnect.
+- **Self-destruct (opt-in).** Pick 30 s, 5 min or 1 hour before you send. When the time is
+  up, the message is erased on both sides. Everything in the chat is erased when you
+  disconnect.
+- **Rotate keys.** Makes new keys at once and destroys every message on **both** sides.
+  Your friend's side is forced to follow. **Ask to rotate** does the same, but only once
+  your friend accepts.
+- **Secrets** (passwords, keys). Switch to *🔑 Secret* and give it a label. The secret is
+  shown as `••••••••` until you click **👁 Show**. **Copy** puts it on the clipboard and
+  takes it off again after 30 s, or at once with **Clear clipboard**:
+  - **Linux (Wayland):** uses `wl-copy` from wl-clipboard (`pacman -S wl-clipboard`). If
+    your wl-copy supports it, the copy is marked as sensitive. Clearing empties the
+    clipboard and the primary selection, if they still hold the secret, and deletes the
+    secret from your **cliphist** history.
+  - **Windows:** the copy is kept out of the clipboard history (Win+V) and the cloud
+    clipboard. Clearing empties the clipboard if it still holds the secret. **Clear
+    clipboard history** clears the whole Windows clipboard history.
+
 ## Updating
 
 Click **Check for updates** in the window, or run:

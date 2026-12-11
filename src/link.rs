@@ -44,6 +44,8 @@ const T_FROM_SHARER: u8 = 2;
 /// Packet from the sender's SRT caller (its viewer) -> goes to the receiver's listener.
 const T_FROM_VIEWER: u8 = 3;
 const T_BYE: u8 = 4;
+/// Chat packets: already encrypted and authenticated end to end by `chat`.
+const T_CHAT: u8 = 5;
 const MAGIC: &[u8; 3] = b"AC2";
 const HELLO_LEN: usize = 47;
 const TAG_AT: usize = 31;
@@ -166,6 +168,8 @@ struct Shared {
     peer_ts: Mutex<Option<(u32, Instant)>>,
     /// Smoothed round-trip time in ms (0 = not measured yet).
     rtt_ms: AtomicU32,
+    /// Where chat packets from the friend go.
+    chat: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
 }
 
 impl Shared {
@@ -239,6 +243,7 @@ impl Link {
             epoch: Instant::now(),
             peer_ts: Mutex::new(None),
             rtt_ms: AtomicU32::new(0),
+            chat: Mutex::new(None),
         });
         let share_port = UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
         let share_sock = UdpSocket::bind("127.0.0.1:0")?;
@@ -295,6 +300,23 @@ impl Link {
                 wan_send(wan, &self.sh.hello(T_HELLO), *to);
             }
             self.sh.changed.notify_all();
+        }
+    }
+
+    /// Chat packets from the friend arrive on the returned receiver.
+    pub fn chat_rx(&self) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *self.sh.chat.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    /// Sends one chat packet to the friend; dropped while the path is down (the chat resends).
+    pub fn send_chat(&self, p: &[u8]) {
+        if let Some((wan, to)) = &*self.sh.wan.lock().unwrap() {
+            let mut b = Vec::with_capacity(1 + p.len());
+            b.push(T_CHAT);
+            b.extend_from_slice(p);
+            let _ = wan.send_to(&b, *to);
         }
     }
 
@@ -519,6 +541,12 @@ fn manager(cfg: LinkCfg, sh: Arc<Shared>, share_sock: UdpSocket, listener: Socke
                 T_FROM_VIEWER => {
                     last_rx = Instant::now();
                     let _ = share_sock.send_to(&buf[1..n], listener);
+                }
+                T_CHAT => {
+                    last_rx = Instant::now();
+                    if let Some(tx) = &*sh.chat.lock().unwrap() {
+                        let _ = tx.send(buf[1..n].to_vec());
+                    }
                 }
                 _ => {
                     let Rx::Hello(h) = decode_hello(&sh.key, &buf[..n], unix_now().as_secs() / WINDOW_SECS) else {

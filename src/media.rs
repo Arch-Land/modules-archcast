@@ -757,8 +757,15 @@ pub fn share_loop(link: &Link, m: &MediaOpts) {
             if checked.elapsed() >= Duration::from_millis(500) {
                 checked = Instant::now();
                 let now = current_source(m);
-                if !m.test_source && (now != src || now.is_dynamic())
-                    && let Ok(t) = source::resolve(&now)
+                let resolved = if !m.test_source && (now != src || now.is_dynamic()) { Some(source::resolve(&now)) } else { None };
+                if let Some(Err(e)) = &resolved {
+                    // the window/tab/app/workspace is gone or hidden: never keep sending that
+                    // area of the screen (it now shows something else). Paused until it's back.
+                    eprintln!("[share] paused: {e}");
+                    moved = true;
+                    break None;
+                }
+                if let Some(Ok(t)) = resolved
                     && t != target
                 {
                     let new_cap = pick_capture(m, &t);

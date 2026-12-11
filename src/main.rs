@@ -58,8 +58,8 @@ USAGE:
   archcast key show                show the saved key and its check code
   archcast doctor                  check tools, GPU encoders, clock
   archcast check [PROFILE]         measure which quality profiles this PC can encode/decode
+  archcast sources [--check SPEC]  list what can be shared (or test one choice now)
   archcast clock                   compare this PC's clock with trusted HTTPS time
-  archcast sources                 list the monitors and windows I can share
   archcast nat-test [--port N]     test what my router does (can a direct connection work?)
   archcast tailscale [status|setup|login]   check / install / log in to Tailscale
   archcast update [--check]        install the newest release in place (signature-checked)
@@ -81,7 +81,8 @@ OPTIONS (default: from the settings file, which the GUI also uses):
   --encoder E       auto | cpu | nvenc | qsv | amf | vaapi (default auto: GPU if it works)
   --codec C         h264 | hevc | av1 (default h264; hevc/av1 need half the bitrate)
   --monitor S       what to share (see `archcast sources`): auto, monitor:NAME (Linux DP-1,
-                    Windows 0/1/...), window:ID, follow-cursor, follow-focus
+                    Windows 0/1/...), window:ID, workspace:N, app:NAME, tab:APP:TITLE,
+                    follow-cursor, follow-focus
   --region WxH+X+Y  Windows: share only this rectangle of the desktop
   --test-source     send a test pattern (and a beep) instead of the screen
   --no-audio        share/connect: don't send my computer's sound (default: send it)
@@ -176,6 +177,16 @@ fn main() -> ExitCode {
             exit(Ok(()))
         }
         "nat-test" => exit(nat_test_cmd(rest)),
+        "sources" if rest.first().is_some_and(|a| a == "--check") => {
+            let spec = rest.get(1).cloned().unwrap_or_default();
+            match source::resolve(&source::Source::parse(&spec)) {
+                Ok(t) => {
+                    println!("{spec}: would share {}", t.label());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => exit(Err(format!("{spec}: {e}"))),
+            }
+        }
         "sources" => {
             for c in source::list() {
                 println!("{:<28} {}", c.spec, c.label);

@@ -850,7 +850,8 @@ impl App {
         });
     }
 
-    /// Picker: monitor / window / follow the mouse / follow the focus. Works while connected too.
+    /// Picker: monitor, workspace, app, browser tab, window, or follow the mouse / focus.
+    /// Works while connected too.
     fn source_ui(&mut self, ui: &mut egui::Ui) {
         if self.sources.is_empty() {
             self.sources = crate::source::list();
@@ -865,8 +866,21 @@ impl App {
         let mut picked: Option<String> = None;
         ui.horizontal(|ui| {
             ui.label("What to share:");
-            egui::ComboBox::from_id_salt("source").width(340.0).selected_text(label).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("source").width(420.0).height(460.0).selected_text(label).show_ui(ui, |ui| {
+                let mut group = "";
                 for c in &self.sources {
+                    let g = match c.spec.split(':').next().unwrap_or("") {
+                        "monitor" | "auto" | "follow-cursor" | "follow-focus" => "Screens",
+                        "workspace" => "Workspaces",
+                        "app" => "Apps",
+                        "tab" => "Browser tabs (the tab in front of each browser window)",
+                        _ => "Windows",
+                    };
+                    if g != group {
+                        group = g;
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(g).color(MUTED).size(12.0));
+                    }
                     if ui.selectable_label(c.spec == current, &c.label).clicked() {
                         picked = Some(c.spec.clone());
                     }

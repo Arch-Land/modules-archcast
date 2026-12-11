@@ -160,7 +160,7 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
 // Download
 // ---------------------------------------------------------------------------------------------
 
-fn curl() -> PathBuf {
+pub(crate) fn curl() -> PathBuf {
     if cfg!(windows) {
         // Full path: never a curl.exe planted in the current folder or on PATH.
         env::var_os("SystemRoot")

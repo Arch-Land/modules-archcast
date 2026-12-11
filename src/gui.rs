@@ -9,6 +9,7 @@
 use crate::chatui::ChatUi;
 use crate::config::{self, Settings};
 use crate::link::{FLAG_SHARE, FLAG_STREAMING, FLAG_VIEW};
+use crate::perf;
 use crate::seclog::{Level, SecLog};
 use crate::tailscale;
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
@@ -56,6 +57,16 @@ struct Live {
     update: String,
     rtt: String,
     source: String,
+    /// My clock vs trusted time: "offset_ms uncertainty_ms" or "unknown".
+    clock: String,
+    /// Friend's clock vs mine: "offset_ms rtt_ms".
+    peerclock: String,
+    /// Friend's hardware summary (hex of perf::Caps text).
+    peerinfo: String,
+    /// Last speed test: "asked got loss" or "error ...".
+    speed: String,
+    /// `archcast check` progress lines ("profile KEY ENC DEC LABEL", "caps HEX", ...).
+    perf: Vec<String>,
     chat: ChatQueue,
 }
 
@@ -171,6 +182,11 @@ fn pump_lines(mut r: Box<dyn Read + Send>, live: Arc<Mutex<Live>>, log: Log, ctx
                     "update" => l.update = value.into(),
                     "rtt" => l.rtt = value.into(),
                     "source" => l.source = value.into(),
+                    "clock" => l.clock = value.into(),
+                    "peerclock" => l.peerclock = value.into(),
+                    "peerinfo" if value.len() <= 4096 => l.peerinfo = value.into(),
+                    "speed" => l.speed = value.into(),
+                    "perf" if l.perf.len() < 100 => l.perf.push(value.into()),
                     "chat" if l.chat.0.len() < 1000 => l.chat.0.push(Zeroizing::new(value.into())),
                     _ => {}
                 }
@@ -323,6 +339,46 @@ fn big_button(ui: &mut egui::Ui, text: &str, fill: Color32, enabled: bool) -> eg
     )
 }
 
+/// "This PC: in sync · friend: 1.2 s ahead" from the clock events.
+fn clock_text(l: &Live) -> Option<(String, Color32)> {
+    let mut parts = Vec::new();
+    let mut color = GREEN;
+    let mine: Vec<i64> = l.clock.split(' ').filter_map(|x| x.parse().ok()).collect();
+    match mine.as_slice() {
+        [off, _] => {
+            parts.push(format!("this PC {}", crate::timesync::describe(*off)));
+            if off.abs() >= crate::timesync::IGNORE_MS {
+                parts.push("corrected by archcast".into());
+            }
+        }
+        _ if l.clock == "unknown" => {
+            parts.push("this PC not checked (offline?)".into());
+            color = MUTED;
+        }
+        _ => {}
+    }
+    let peer: Vec<i64> = l.peerclock.split(' ').filter_map(|x| x.parse().ok()).collect();
+    if let [off, _] = peer.as_slice() {
+        let d = crate::timesync::describe(-*off);
+        parts.push(if d == "in sync" { "friend in sync".into() } else { format!("friend {d} of this PC") });
+        if off.abs() >= 3000 {
+            color = AMBER;
+        }
+    }
+    (!parts.is_empty()).then(|| (parts.join(" · "), color))
+}
+
+fn width_label(w: u32) -> String {
+    match w {
+        1280 => "1280 px (720p)".into(),
+        1920 => "1920 px (1080p)".into(),
+        2560 => "2560 px (1440p)".into(),
+        3440 => "3440 px (ultrawide)".into(),
+        3840 => "3840 px (4K)".into(),
+        w => format!("{w} px"),
+    }
+}
+
 fn hint(ui: &mut egui::Ui, text: impl Into<String>) {
     ui.label(RichText::new(text.into()).color(MUTED).size(12.5));
 }
@@ -401,6 +457,14 @@ struct App {
     ts: TsState,
     log_search: String,
     look: (String, u32),
+    /// Performance check of this PC (kept while the window is open).
+    perf_run: Option<Session>,
+    caps: Option<perf::Caps>,
+    /// Friend's results and the measured connection, for this connection only.
+    peer_caps: Option<perf::Caps>,
+    link_mbit: Option<f64>,
+    /// My hardware summary went to the friend on this connection.
+    info_sent: bool,
 }
 
 impl App {
@@ -433,6 +497,11 @@ impl App {
             ts: Arc::new(Mutex::new(Ts::default())),
             log_search: String::new(),
             look: (String::new(), 0),
+            perf_run: None,
+            caps: None,
+            peer_caps: None,
+            link_mbit: None,
+            info_sent: false,
         }
     }
 
@@ -485,6 +554,8 @@ impl App {
             s.max_width.to_string(),
             "--encoder".into(),
             s.encoder.clone(),
+            "--codec".into(),
+            s.codec.clone(),
             "--latency".into(),
             if s.latency_ms == 0 { "auto".into() } else { s.latency_ms.to_string() },
         ];
@@ -509,6 +580,9 @@ impl App {
         if s.upnp {
             a.push("--upnp".into());
         }
+        if !s.time_sync {
+            a.push("--no-time-check".into());
+        }
         match Session::start(a, s.key.trim(), self.log.clone(), ctx.clone()) {
             Ok(j) => self.session = Some(j),
             Err(e) => self.error = Some(format!("Could not start: {e}")),
@@ -530,8 +604,41 @@ impl App {
             }
             self.log.lock().unwrap().wipe();
             self.chat.reset();
+            self.peer_caps = None;
+            self.link_mbit = None;
+            self.info_sent = false;
         }
         self.was_running = running;
+    }
+
+    /// Performance results in, my summary out to the friend, the friend's summary in.
+    fn feed_perf(&mut self) {
+        if let Some(run) = self.perf_run.as_mut() {
+            let lines = std::mem::take(&mut run.live.lock().unwrap().perf);
+            for l in lines {
+                if let Some(h) = l.strip_prefix("caps ")
+                    && let Some(t) = crate::chat::unhex(h).and_then(|b| String::from_utf8(b).ok()) {
+                    self.caps = Some(perf::Caps::parse(&t));
+                    self.info_sent = false;
+                }
+            }
+        }
+        let Some(sess) = self.session.as_mut().filter(|s| s.ended.is_none()) else { return };
+        let (info, speed, secure) = {
+            let l = sess.live.lock().unwrap();
+            (l.peerinfo.clone(), l.speed.clone(), l.link == "open")
+        };
+        if !info.is_empty() {
+            self.peer_caps = crate::chat::unhex(&info).and_then(|b| String::from_utf8(b).ok()).map(|t| perf::Caps::parse(&t));
+        }
+        let w: Vec<&str> = speed.split(' ').collect();
+        if w.len() == 3 && w[0] != "error" {
+            self.link_mbit = w[1].parse().ok();
+        }
+        if secure && !self.info_sent && let Some(c) = &self.caps {
+            sess.send(&format!("ctl info {}", crate::chat::hex(c.to_text().as_bytes())));
+            self.info_sent = true;
+        }
     }
 
     fn generate_key(&mut self) {
@@ -807,6 +914,11 @@ impl App {
                     None => hint(ui, "starts when your friend is found"),
                 }
                 ui.end_row();
+                if let Some((text, color)) = clock_text(&l) {
+                    ui.label(RichText::new("Clocks").color(MUTED));
+                    ui.colored_label(color, text);
+                    ui.end_row();
+                }
                 if l.link == "open" {
                     ui.label(RichText::new("Friend").color(MUTED));
                     let mut v = Vec::new();
@@ -998,6 +1110,11 @@ impl App {
                     "Only if connecting fails. While connected, asks your router to forward the UDP ports above to this PC. \
                      Removed when you disconnect. Does not help behind your provider's NAT (CGNAT): use Tools > Test my connection.",
                 );
+                ui.checkbox(&mut self.s.time_sync, "Check my clock before connecting").on_hover_text(
+                    "Both PCs' clocks must agree within a few seconds to find each other. Before connecting, archcast reads the time \
+                     from GitHub over HTTPS (the same server it uses for signed updates; nothing about you is sent) and, if this PC's \
+                     clock is off, uses the corrected time itself. The Windows/Linux clock is never changed and no admin rights are needed.",
+                );
             });
         });
         ui.add_space(8.0);
@@ -1091,6 +1208,8 @@ impl App {
     }
 
     fn settings_video(&mut self, ui: &mut egui::Ui, busy: bool) {
+        self.profiles_card(ui, busy);
+        ui.add_space(10.0);
         card(ui, "Video", |ui| {
             if busy {
                 hint(ui, "Disconnect to change these.");
@@ -1105,17 +1224,27 @@ impl App {
                         }
                     });
                     ui.end_row();
+                    ui.label("Format");
+                    let codec = crate::media::Codec::parse(&self.s.codec);
+                    egui::ComboBox::from_id_salt("codec").selected_text(codec.label()).width(260.0).show_ui(ui, |ui| {
+                        for c in [crate::media::Codec::H264, crate::media::Codec::Hevc, crate::media::Codec::Av1] {
+                            ui.selectable_value(&mut self.s.codec, c.key().to_string(), c.label());
+                        }
+                    })
+                    .response
+                    .on_hover_text("HEVC and AV1 need about half the bitrate of H.264 for the same picture. AV1 encoding needs RTX 40, Intel Arc or RX 7000.");
+                    ui.end_row();
                     ui.label("Frames per second");
-                    ui.add(egui::Slider::new(&mut self.s.fps, 5..=120));
+                    ui.add(egui::Slider::new(&mut self.s.fps, 5..=crate::media::MAX_FPS));
                     ui.end_row();
                     ui.label("Bitrate");
-                    ui.add(egui::Slider::new(&mut self.s.bitrate_mbit, 1..=80).suffix(" Mbit/s"))
-                        .on_hover_text("Your upload must handle this. 8-20 Mbit/s looks great for games at 1080p60.");
+                    ui.add(egui::Slider::new(&mut self.s.bitrate_mbit, 1..=crate::media::MAX_MBIT).suffix(" Mbit/s").logarithmic(true))
+                        .on_hover_text("Your upload must carry this. Use Test connection speed while connected.");
                     ui.end_row();
                     ui.label("Max width");
-                    egui::ComboBox::from_id_salt("width").selected_text(format!("{} px", self.s.max_width)).show_ui(ui, |ui| {
-                        for w in [1280, 1600, 1920, 2560, 3840] {
-                            ui.selectable_value(&mut self.s.max_width, w, format!("{w} px"));
+                    egui::ComboBox::from_id_salt("width").selected_text(width_label(self.s.max_width)).show_ui(ui, |ui| {
+                        for w in [1280, 1600, 1920, 2560, 3440, 3840] {
+                            ui.selectable_value(&mut self.s.max_width, w, width_label(w));
                         }
                     });
                     ui.end_row();
@@ -1138,6 +1267,107 @@ impl App {
                 });
                 ui.checkbox(&mut self.s.test_source, "Send a test pattern instead of my screen");
             });
+        });
+    }
+
+    /// The profile that matches the current video settings, if any.
+    fn current_profile(&self) -> Option<&'static perf::Profile> {
+        perf::PROFILES.iter().find(|p| {
+            p.fps == self.s.fps && p.width == self.s.max_width && p.codec.key() == self.s.codec && p.mbit == self.s.bitrate_mbit
+        })
+    }
+
+    fn profiles_card(&mut self, ui: &mut egui::Ui, busy: bool) {
+        card(ui, "Quality profiles", |ui| {
+            hint(ui, "Each profile is a resolution, frame rate, format and bitrate that work well together. \
+                      Run the performance check on both PCs, then connect: each side sees which profiles this pair of PCs and this connection can carry.");
+            ui.add_space(6.0);
+            let me = self.caps.clone().unwrap_or_default();
+            let friend = self.peer_caps.clone();
+            let best = self.caps.as_ref().and_then(|c| perf::recommend(c, friend.as_ref(), self.link_mbit));
+            let current = self.current_profile().map(|p| p.key);
+            egui::Grid::new("profiles").num_columns(4).spacing([12.0, 6.0]).striped(true).show(ui, |ui| {
+                for p in perf::PROFILES {
+                    let picked = current == Some(p.key);
+                    let label = if picked { RichText::new(p.name).strong() } else { RichText::new(p.name) };
+                    if ui.add_enabled(!busy, egui::RadioButton::new(picked, label)).on_hover_text(p.note).clicked() {
+                        self.s.fps = p.fps;
+                        self.s.max_width = p.width;
+                        self.s.codec = p.codec.key().into();
+                        self.s.bitrate_mbit = p.mbit;
+                    }
+                    ui.label(RichText::new(format!("{} · {} Mbit/s", p.codec.label(), p.mbit)).color(MUTED).size(12.5));
+                    match perf::fit(p, &me, friend.as_ref(), self.link_mbit) {
+                        perf::Fit::Unknown => pill(ui, "not checked", MUTED),
+                        perf::Fit::Good if best.is_some_and(|b| b.key == p.key) => pill(ui, "recommended", GREEN),
+                        perf::Fit::Good => pill(ui, "runs well", GREEN),
+                        perf::Fit::Limited(why) => {
+                            ui.horizontal(|ui| pill(ui, "limited", AMBER)).response.on_hover_text(why.join("\n"));
+                        }
+                    }
+                    let detail = match (me.enc(p.key), friend.as_ref().and_then(|f| f.dec(p.key))) {
+                        (Some(e), Some(d)) => format!("encode {e:.0} fps, friend decodes {d:.0} fps"),
+                        (Some(e), None) => format!("encode {e:.0} fps, decode {:.0} fps here", me.dec(p.key).unwrap_or(0.0)),
+                        _ => String::new(),
+                    };
+                    ui.label(RichText::new(detail).color(MUTED).size(12.0));
+                    ui.end_row();
+                }
+            });
+            if let Some(p) = self.current_profile()
+                && let perf::Fit::Limited(why) = perf::fit(p, &me, friend.as_ref(), self.link_mbit) {
+                ui.add_space(4.0);
+                for w in why {
+                    ui.label(RichText::new(format!("Possible bottleneck: {w}.")).color(AMBER));
+                }
+            }
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                let running = self.perf_run.as_mut().is_some_and(Session::running);
+                if ui.add_enabled(!running, egui::Button::new("Run performance check")).on_hover_text(
+                    "Measures each profile on this PC: encoder and decoder speed and the display's refresh rate. Takes one to three minutes.",
+                ).clicked() {
+                    self.perf_run = Session::start(vec!["check".into(), "--gui-child".into()], "", self.tools_log.clone(), ui.ctx().clone()).ok();
+                }
+                if running {
+                    ui.spinner();
+                    let done = self.perf_run.as_ref().map(|r| r.live.lock().unwrap().perf.len()).unwrap_or(0);
+                    hint(ui, format!("Measuring… {done} of {} steps", perf::PROFILES.len() + 1));
+                }
+                let connected = self.live().is_some_and(|l| l.link == "open");
+                let mbit = ((self.s.bitrate_mbit as f64 * 1.3).ceil() as u32).min(crate::control::PROBE_MAX_MBIT);
+                if ui
+                    .add_enabled(connected, egui::Button::new(format!("Test connection speed ({mbit} Mbit/s)")))
+                    .on_hover_text("Sends encrypted test data to your friend for 3 seconds and measures what arrives.")
+                    .clicked()
+                    && let Some(sess) = self.session.as_mut() {
+                    sess.live.lock().unwrap().speed = "running".into();
+                    sess.send(&format!("ctl speedtest {mbit}"));
+                }
+            });
+            if let Some(l) = self.live() {
+                let w: Vec<&str> = l.speed.split(' ').collect();
+                match w.as_slice() {
+                    ["running"] => hint(ui, "Testing the connection…"),
+                    ["error", rest @ ..] => {
+                        ui.label(RichText::new(format!("Speed test: {}", rest.join(" "))).color(AMBER));
+                    }
+                    [asked, got, loss] => {
+                        let ok = got.parse::<f64>().unwrap_or(0.0) >= asked.parse::<f64>().unwrap_or(1.0) * 0.9;
+                        ui.label(RichText::new(format!("Sent {asked} Mbit/s, {got} Mbit/s arrived, {loss}% lost.")).color(if ok { GREEN } else { AMBER }));
+                    }
+                    _ => {}
+                }
+                if let Some(f) = &self.peer_caps {
+                    hint(ui, format!(
+                        "Friend's PC ({}): display {}.",
+                        if f.os.is_empty() { "unknown system" } else { &f.os },
+                        f.refresh.map(|r| format!("{r} Hz")).unwrap_or_else(|| "refresh unknown".into())
+                    ));
+                } else if l.link == "open" {
+                    hint(ui, "Your friend has not shared performance results yet (they appear once they run the check).");
+                }
+            }
         });
     }
 
@@ -1472,6 +1702,7 @@ impl eframe::App for App {
         }
         self.track_end();
         self.feed_chat();
+        self.feed_perf();
         let busy = self.running();
 
         egui::Panel::left("nav").exact_size(190.0).resizable(false).show(ui, |ui| self.nav(ui));

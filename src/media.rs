@@ -23,6 +23,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub const MAX_FPS: u32 = 240;
+pub const MAX_MBIT: u32 = 250;
+
 #[derive(Clone, Debug)]
 pub struct MediaOpts {
     pub fps: u32,
@@ -35,6 +38,8 @@ pub struct MediaOpts {
     pub region: Option<String>,
     /// auto | cpu | nvenc | qsv | amf | vaapi
     pub encoder: String,
+    /// h264 | hevc | av1 (see [`Codec`]).
+    pub codec: Codec,
     pub test_source: bool,
     /// SRT buffer in ms; 0 = automatic from the measured round-trip time.
     pub latency_ms: u32,
@@ -98,6 +103,42 @@ fn srt_params(m: &MediaOpts, link: &Link) -> String {
 // Encoders
 // ---------------------------------------------------------------------------------------------
 
+/// Video format. H.264 plays everywhere; HEVC and AV1 need about half the bitrate for the same
+/// picture, which is what makes 1440p/4K and 144-240 fps practical over a home upload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Codec {
+    #[default]
+    H264,
+    Hevc,
+    Av1,
+}
+
+impl Codec {
+    pub fn parse(s: &str) -> Codec {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "hevc" | "h265" | "h.265" => Codec::Hevc,
+            "av1" => Codec::Av1,
+            _ => Codec::H264,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Codec::H264 => "h264",
+            Codec::Hevc => "hevc",
+            Codec::Av1 => "av1",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Codec::H264 => "H.264",
+            Codec::Hevc => "HEVC (H.265)",
+            Codec::Av1 => "AV1",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Enc {
     Cpu,
@@ -108,19 +149,30 @@ pub enum Enc {
 }
 
 impl Enc {
-    pub fn codec(&self) -> &'static str {
-        match self {
-            Enc::Cpu => "libx264",
-            Enc::Nvenc => "h264_nvenc",
-            Enc::Qsv => "h264_qsv",
-            Enc::Amf => "h264_amf",
-            Enc::Vaapi(_) => "h264_vaapi",
+    /// ffmpeg encoder name for this hardware and video format.
+    pub fn codec(&self, c: Codec) -> &'static str {
+        match (self, c) {
+            (Enc::Cpu, Codec::H264) => "libx264",
+            (Enc::Cpu, Codec::Hevc) => "libx265",
+            (Enc::Cpu, Codec::Av1) => "libsvtav1",
+            (Enc::Nvenc, Codec::H264) => "h264_nvenc",
+            (Enc::Nvenc, Codec::Hevc) => "hevc_nvenc",
+            (Enc::Nvenc, Codec::Av1) => "av1_nvenc",
+            (Enc::Qsv, Codec::H264) => "h264_qsv",
+            (Enc::Qsv, Codec::Hevc) => "hevc_qsv",
+            (Enc::Qsv, Codec::Av1) => "av1_qsv",
+            (Enc::Amf, Codec::H264) => "h264_amf",
+            (Enc::Amf, Codec::Hevc) => "hevc_amf",
+            (Enc::Amf, Codec::Av1) => "av1_amf",
+            (Enc::Vaapi(_), Codec::H264) => "h264_vaapi",
+            (Enc::Vaapi(_), Codec::Hevc) => "hevc_vaapi",
+            (Enc::Vaapi(_), Codec::Av1) => "av1_vaapi",
         }
     }
 
     pub fn label(&self) -> String {
         match self {
-            Enc::Cpu => "x264 (CPU)".into(),
+            Enc::Cpu => "CPU (software)".into(),
             Enc::Nvenc => "NVIDIA NVENC (GPU)".into(),
             Enc::Qsv => "Intel Quick Sync (GPU)".into(),
             Enc::Amf => "AMD AMF (GPU)".into(),
@@ -132,7 +184,7 @@ impl Enc {
         *self != Enc::Cpu
     }
 
-    fn pre_input(&self) -> Vec<String> {
+    pub(crate) fn pre_input(&self) -> Vec<String> {
         match self {
             Enc::Vaapi(dev) => vec!["-vaapi_device".into(), dev.clone()],
             _ => vec![],
@@ -140,41 +192,56 @@ impl Enc {
     }
 
     /// Output-side encoder args. `pre_filter` runs first (e.g. "hwdownload,format=bgra,").
-    fn args(&self, m: &MediaOpts, pre_filter: &str) -> Vec<String> {
+    pub(crate) fn args(&self, m: &MediaOpts, pre_filter: &str) -> Vec<String> {
         let w = m.max_width.max(320);
         let scale = format!("{pre_filter}scale='trunc(min({w},iw)/2)*2':-2");
         let b = m.bitrate.clone();
         let buf = half_second(&b);
         let gop = (m.fps * 2).to_string();
+        let name = self.codec(m.codec);
         let mut a: Vec<String> = vec!["-vf".into()];
         match self {
             Enc::Cpu => {
                 a.push(format!("{scale},format=yuv420p"));
-                a.extend(s(&["-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-crf", "23"]));
+                a.extend(["-c:v".into(), name.into()]);
+                match m.codec {
+                    Codec::H264 => a.extend(s(&["-preset", "veryfast", "-tune", "zerolatency", "-crf", "23"])),
+                    Codec::Hevc => a.extend(s(&["-preset", "ultrafast", "-tune", "zerolatency", "-crf", "26"])),
+                    Codec::Av1 => a.extend(s(&["-preset", "12", "-svtav1-params", "rc=0:lookahead=0", "-crf", "35"])),
+                }
                 a.extend(["-maxrate".into(), b, "-bufsize".into(), buf]);
             }
             Enc::Nvenc => {
                 a.push(format!("{scale},format=nv12"));
-                a.extend(s(&["-c:v", "h264_nvenc", "-preset", "p4", "-tune", "ll", "-zerolatency", "1", "-rc", "cbr"]));
+                a.extend(["-c:v".into(), name.into()]);
+                // a faster preset at very high frame rates / 4K keeps one frame's encode well under the frame time
+                let preset = if m.fps > 120 || m.max_width > 2560 { "p2" } else { "p4" };
+                a.extend(s(&["-preset", preset, "-tune", "ll", "-zerolatency", "1", "-rc", "cbr"]));
                 a.extend(["-b:v".into(), b.clone(), "-maxrate".into(), b, "-bufsize".into(), buf.clone()]);
             }
             Enc::Qsv => {
                 a.push(format!("{scale},format=nv12"));
-                a.extend(s(&["-c:v", "h264_qsv", "-preset", "veryfast", "-async_depth", "1"]));
+                a.extend(["-c:v".into(), name.into()]);
+                a.extend(s(&["-preset", "veryfast", "-async_depth", "1"]));
                 a.extend(["-b:v".into(), b.clone(), "-maxrate".into(), b, "-bufsize".into(), buf.clone()]);
             }
             Enc::Amf => {
                 a.push(format!("{scale},format=nv12"));
-                a.extend(s(&["-c:v", "h264_amf", "-usage", "ultralowlatency", "-quality", "speed", "-rc", "cbr"]));
+                a.extend(["-c:v".into(), name.into()]);
+                a.extend(s(&["-usage", "ultralowlatency", "-quality", "speed", "-rc", "cbr"]));
                 a.extend(["-b:v".into(), b.clone(), "-maxrate".into(), b, "-bufsize".into(), buf.clone()]);
             }
             Enc::Vaapi(_) => {
                 a.push(format!("{scale},format=nv12,hwupload"));
-                a.extend(s(&["-c:v", "h264_vaapi", "-rc_mode", "CBR"]));
+                a.extend(["-c:v".into(), name.into()]);
+                a.extend(s(&["-rc_mode", "CBR"]));
                 a.extend(["-b:v".into(), b.clone(), "-maxrate".into(), b, "-bufsize".into(), buf.clone()]);
             }
         }
-        a.extend(["-g".into(), gop, "-bf".into(), "0".into()]);
+        a.extend(["-g".into(), gop]);
+        if !(m.codec == Codec::Av1 && *self == Enc::Cpu) {
+            a.extend(s(&["-bf", "0"]));
+        }
         a
     }
 
@@ -182,21 +249,27 @@ impl Enc {
     fn wf_args(&self, m: &MediaOpts) -> Vec<String> {
         let b = &m.bitrate;
         let p = |kv: String| ["-p".to_string(), kv];
-        let mut a = vec!["-c".to_string(), self.codec().to_string()];
+        let mut a = vec!["-c".to_string(), self.codec(m.codec).to_string()];
         match self {
             Enc::Cpu => {
                 let w = m.max_width.max(320);
                 a.extend(["-x".into(), "yuv420p".into()]);
                 a.extend(["-F".into(), format!("scale='trunc(min({w},iw)/2)*2':-2")]);
-                for kv in ["preset=veryfast", "tune=zerolatency", "crf=23"] {
-                    a.extend(p(kv.into()));
+                let opts: &[&str] = match m.codec {
+                    Codec::H264 => &["preset=veryfast", "tune=zerolatency", "crf=23"],
+                    Codec::Hevc => &["preset=ultrafast", "tune=zerolatency", "crf=26"],
+                    Codec::Av1 => &["preset=12", "crf=35"],
+                };
+                for kv in opts {
+                    a.extend(p(kv.to_string()));
                 }
                 a.extend(p(format!("maxrate={b}")));
                 a.extend(p(format!("bufsize={}", half_second(b))));
             }
             Enc::Nvenc => {
                 a.extend(["-x".into(), "yuv420p".into()]);
-                for kv in ["preset=p4", "tune=ll", "zerolatency=1", "rc=cbr"] {
+                let preset = if m.fps > 120 || m.max_width > 2560 { "preset=p2" } else { "preset=p4" };
+                for kv in [preset, "tune=ll", "zerolatency=1", "rc=cbr"] {
                     a.extend(p(kv.into()));
                 }
                 a.extend(p(format!("b={b}")));
@@ -213,7 +286,9 @@ impl Enc {
             Enc::Qsv | Enc::Amf => {}
         }
         a.extend(p(format!("g={}", m.fps * 2)));
-        a.extend(p("bf=0".into()));
+        if !(m.codec == Codec::Av1 && *self == Enc::Cpu) {
+            a.extend(p("bf=0".into()));
+        }
         a
     }
 }
@@ -246,7 +321,7 @@ pub fn candidates(pref: &str) -> Vec<Enc> {
 }
 
 /// Encodes a few frames from `input` to check that an encoder really works here.
-fn probe(enc: &Enc, m: &MediaOpts, input: &[String], pre_filter: &str) -> bool {
+pub(crate) fn probe(enc: &Enc, m: &MediaOpts, input: &[String], pre_filter: &str) -> bool {
     let mut a = s(&["-hide_banner", "-loglevel", "error"]);
     a.extend(enc.pre_input());
     a.extend(input.iter().cloned());

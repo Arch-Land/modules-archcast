@@ -51,6 +51,9 @@ const T_FROM_VIEWER: u8 = 3;
 const T_BYE: u8 = 4;
 /// Chat packets: already encrypted and authenticated end to end by `chat`.
 const T_CHAT: u8 = 5;
+/// Control messages (hardware info, speed test, clock comparison), sealed with the same
+/// end-to-end keys as the video: nothing of it is readable or forgeable on the way.
+const T_CTRL: u8 = 6;
 /// Protocol 3 (0.5): video/sound encrypted by archcast with post-quantum session keys.
 const MAGIC: &[u8; 3] = b"AC3";
 /// 0.2-0.4: refused with a clear "update archcast" message.
@@ -64,8 +67,9 @@ pub const PORT_SLOTS: u16 = 8;
 const KEEPALIVE: Duration = Duration::from_secs(1);
 const LINK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// archcast's wall clock: the system clock, corrected if it was found to be off (see timesync).
 pub fn unix_now() -> Duration {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
+    crate::timesync::now()
 }
 
 fn punch_ttl() -> u32 {
@@ -265,6 +269,8 @@ struct Shared {
     chat: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
     /// None until the key exchange is done: no video/sound passes without it.
     crypt: Mutex<Option<Crypt>>,
+    /// Where control messages from the friend go (already decrypted and checked).
+    ctrl: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
 }
 
 impl Shared {
@@ -338,6 +344,7 @@ impl Link {
             epoch: Instant::now(),
             peer_ts: Mutex::new(None),
             rtt_ms: AtomicU32::new(0),
+            ctrl: Mutex::new(None),
             chat: Mutex::new(None),
             crypt: Mutex::new(None),
         });
@@ -413,6 +420,26 @@ impl Link {
             b.push(T_CHAT);
             b.extend_from_slice(p);
             let _ = wan.send_to(&b, *to);
+        }
+    }
+
+    /// Control messages from the friend arrive on the returned receiver.
+    pub fn ctrl_rx(&self) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *self.sh.ctrl.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    /// Sends one control message, end-to-end encrypted. False while there are no keys yet or
+    /// the path is down (nothing is ever sent in the clear).
+    pub fn send_ctrl(&self, msg: &[u8]) -> bool {
+        let Some(p) = self.sh.crypt.lock().unwrap().as_mut().map(|c| c.seal(T_CTRL, msg)) else { return false };
+        match &*self.sh.wan.lock().unwrap() {
+            Some((wan, to)) => {
+                wan_send(wan, &p, *to);
+                true
+            }
+            None => false,
         }
     }
 
@@ -658,6 +685,15 @@ fn manager(cfg: LinkCfg, sh: Arc<Shared>, share_sock: UdpSocket, listener: Socke
                         }
                     } else {
                         let _ = share_sock.send_to(&pt, listener);
+                    }
+                }
+                T_CTRL => {
+                    let Some(pt) = sh.crypt.lock().unwrap().as_mut().and_then(|c| c.open(&buf[..n])) else {
+                        continue;
+                    };
+                    last_rx = Instant::now();
+                    if let Some(tx) = &*sh.ctrl.lock().unwrap() {
+                        let _ = tx.send(pt);
                     }
                 }
                 T_CHAT => {

@@ -9,7 +9,7 @@ window or from the command line. No accounts, no servers in the middle.
 | **Private** | Every connection starts a fresh hybrid key exchange, **X25519 + ML-KEM-1024** (post-quantum, NIST FIPS 203), authenticated with a key only you two share. Video, sound and chat are encrypted by archcast (ChaCha20-Poly1305) before they leave the PC. Nothing is sent before the keys exist. |
 | **Direct** | archcast punches through both home routers itself; the stream goes straight from one PC to the other. When routers refuse, Tailscale (built-in setup) or UPnP can help. |
 | **Two-way, with sound** | Both of you can share and watch at once. The computer's sound goes along, in sync. |
-| **Fast** | GPU encoding (NVENC, Quick Sync, AMF, VAAPI) when available, low-latency settings, a video buffer sized from the measured round trip. The encryption costs a tiny fraction of one CPU core, even at 80 Mbit/s. |
+| **Fast** | Up to **4K and 240 fps**, in H.264, HEVC or AV1, with GPU encoding (NVENC, Quick Sync, AMF, VAAPI). **Quality profiles** are measured on both PCs and over your connection, and archcast names the bottleneck when one can't keep up. The encryption costs a tiny fraction of one CPU core, even at 300 Mbit/s. |
 | **Chat and secrets** | Encrypted chat with optional self-destruct, key rotation that wipes both sides, and secret sharing with a reveal button and automatic clipboard clearing. |
 | **Least privilege** | archcast never runs as administrator. Admin is asked only to install (MSI, Arch package, Tailscale). |
 
@@ -20,6 +20,8 @@ window or from the command line. No accounts, no servers in the middle.
 - [Connect](#connect)
 - [What you share, and permission](#what-you-share-and-permission)
 - [Chat and secrets](#chat-and-secrets)
+- [Quality profiles and performance](#quality-profiles-and-performance)
+- [Clocks](#clocks)
 - [Settings](#settings)
 - [Logs and privacy](#logs-and-privacy)
 - [If it doesn't connect](#if-it-doesnt-connect) (Tailscale, UPnP, NAT test)
@@ -127,6 +129,48 @@ disk, and everything is destroyed when you disconnect.
     clipboard. Clearing empties the clipboard if it still holds the secret. **Clear clipboard
     history** empties the whole Windows clipboard history.
 
+## Quality profiles and performance
+
+**Settings > Video** lists profiles from light to heavy:
+
+| Profile | Format | Bitrate |
+|---|---|---|
+| Desktop 1080p30 | H.264 | 6 Mbit/s |
+| Low bandwidth 1080p60 | AV1 | 8 Mbit/s |
+| Smooth 1080p60 | HEVC | 12 Mbit/s |
+| Competitive 1080p144 | HEVC | 30 Mbit/s |
+| Competitive 1080p240 | HEVC | 50 Mbit/s |
+| Sharp 1440p120 | HEVC | 40 Mbit/s |
+| 4K 60 | HEVC | 45 Mbit/s |
+| 4K 120 | HEVC | 80 Mbit/s |
+| 4K 240 (experimental) | HEVC | 150 Mbit/s |
+
+Whether a profile works depends on both PCs and the connection, so archcast measures instead
+of guessing:
+
+1. **Run performance check** (both PCs, once; or `archcast check`): for every profile, how many
+   frames per second this PC's encoder and decoder really reach, and the display's refresh rate.
+2. Connect. Each PC sends its results to the other (end-to-end encrypted), so the sharer sees
+   whether the *viewer* can decode and display the profile.
+3. **Test connection speed** sends encrypted test data for 3 seconds and measures what arrives.
+
+Each profile is then marked **recommended**, **runs well** or **limited**, with the bottleneck named
+(e.g. "the viewer decodes only 90 fps", "the viewer's display shows only 144 Hz", "the connection
+carries 60 Mbit/s, this needs about 100"). You can still pick any profile or set the values by hand.
+
+Note: the video window decodes on the CPU. A 12th-gen Core i5 handles 1080p240 and 4K60 in
+HEVC; 4K120 and above may need the check to confirm.
+
+## Clocks
+
+The two PCs find each other on a schedule that changes every 12 seconds, so their clocks must
+agree within a few seconds. Before connecting, archcast reads the time from **GitHub over HTTPS**
+(the same server it uses for signed updates; TLS authenticates it, nothing about you is sent) and,
+if this PC's clock is off, uses the corrected time **itself**. The system clock is never changed,
+so no admin rights are needed. While connected, both PCs compare clocks over the encrypted link;
+the Home page shows both. Turn it off in Settings > Connection, or `--no-time-check`;
+`archcast clock` checks on demand.
+
 ## Settings
 
 Saved automatically. Connection, video and sound settings apply at the next Connect.
@@ -134,8 +178,8 @@ Saved automatically. Connection, video and sound settings apply at the next Conn
 | Tab | What's there |
 |---|---|
 | General | theme (dark, light, system), size, reset to defaults (keeps the key and address) |
-| Connection | UDP port, UPnP, **Tailscale**: status, one-click install and login, your devices with **Use as friend** |
-| Video | encoder, frames per second (up to 120), bitrate (up to 80 Mbit/s), max width (up to 3840), video buffer, test pattern |
+| Connection | UDP port, UPnP, clock check, **Tailscale**: status, one-click install and login, your devices with **Use as friend** |
+| Video | quality profiles, performance check, connection speed test; encoder, format (H.264, HEVC, AV1), frames per second (up to 240), bitrate (up to 250 Mbit/s), max width (up to 3840), video buffer, test pattern |
 | Sound | share the computer's sound |
 | Privacy & security | shared key, chat self-destruct default, clipboard clearing time, how your data is protected |
 | Logging | log level, lines kept in memory, destroy the log now |
@@ -158,8 +202,8 @@ filter and search.
 1. Did you both click Connect, each with the **other's** address?
 2. **"different key"**: compare the check codes; agree on one key again.
 3. **"older archcast"**: both need 0.5 or newer.
-4. **Clocks** must agree within about 2 seconds (Tools > World clock shows UTC, the same in every
-   time zone). On Windows, `tools/windows/use-arch-ntp.bat` points the clock at the Arch Linux
+4. **Clocks** must agree within a few seconds; archcast checks and corrects its own time (see
+   [Clocks](#clocks)). If GitHub can't be reached, Tools > World clock shows UTC. On Windows, `tools/windows/use-arch-ntp.bat` points the clock at the Arch Linux
    NTP pool (`restore-windows-ntp.bat` undoes it).
 5. **Tools > Test my connection** (or `archcast nat-test`) on both PCs: whether your router keeps
    ports (hole punching works), changes them per destination ("symmetric" NAT), whether you are
@@ -283,7 +327,9 @@ the window; the chat is window-only). Ctrl+C disconnects. One direction only: `a
 |---|---|
 | `--monitor S` | what to share: `auto`, `monitor:NAME` (Linux `DP-1`, Windows `0`, `1`…), `window:ID`, `follow-cursor`, `follow-focus` (`archcast sources` lists them) |
 | `--encoder auto\|cpu\|nvenc\|qsv\|amf\|vaapi` | video encoder (default: the first GPU encoder that works) |
-| `--fps 60` / `--bitrate 12M` / `--max-width 2560` | quality vs. upload |
+| `--fps 60` / `--bitrate 12M` / `--max-width 2560` | quality vs. upload (up to 240 fps, 250M, 3840) |
+| `--codec h264\|hevc\|av1` | video format (HEVC/AV1: about half the bitrate for the same picture) |
+| `--no-time-check` | don't compare the clock with GitHub's HTTPS time before connecting |
 | `--latency auto` | video buffer: about 4x the round trip (min 80 ms), or fixed ms |
 | `--port 7001` | base UDP port, same on both PCs (uses 7001-7008) |
 | `--no-audio` / `--no-share` / `--no-view` | turn parts off |
@@ -291,6 +337,7 @@ the window; the chat is window-only). Ctrl+C disconnects. One direction only: `a
 | `--test-source` | test pattern and beep instead of screen and sound |
 
 Other commands: `archcast doctor` (check ffmpeg, capture, sound, GPU encoders),
+`archcast check [PROFILE]` (measure the quality profiles), `archcast clock`,
 `archcast nat-test`, `archcast tailscale status|setup|login`, `archcast sources`,
 `archcast key new|set|show`, `archcast update`. `archcast --help` lists everything.
 `ARCHCAST_DEBUG=1` prints the ffmpeg commands.
@@ -335,7 +382,7 @@ built on demand: add the `run-ci` label.
 - Exactly two people; no remote control.
 - Sound is the whole PC's output (default device when the stream starts).
 - Linux sharing needs a wlroots compositor (Hyprland, Sway…); GNOME/KDE are not supported.
-- Watching decodes on the CPU (cheap for H.264).
+- Watching decodes on the CPU: fine up to 1080p240 / 4K60 on current CPUs; run the check for more.
 - Protocol 3: archcast 0.5 does not talk to 0.4 or older.
 - The Windows builds ship ffmpeg (GPL, BtbN/FFmpeg-Builds); its license is installed as
   `FFMPEG-LICENSE.txt`.

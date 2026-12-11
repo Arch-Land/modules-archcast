@@ -16,14 +16,17 @@ mod chat;
 mod chatui;
 mod clipboard;
 mod config;
+mod control;
 mod gui;
 mod link;
 mod media;
 mod nat;
+mod perf;
 mod proc;
 mod seclog;
 mod source;
 mod tailscale;
+mod timesync;
 mod update;
 
 use config::Settings;
@@ -54,6 +57,8 @@ USAGE:
   archcast key set [KEY]           save the key my friend sent me (asks if KEY is omitted)
   archcast key show                show the saved key and its check code
   archcast doctor                  check tools, GPU encoders, clock
+  archcast check [PROFILE]         measure which quality profiles this PC can encode/decode
+  archcast clock                   compare this PC's clock with trusted HTTPS time
   archcast sources                 list the monitors and windows I can share
   archcast nat-test [--port N]     test what my router does (can a direct connection work?)
   archcast tailscale [status|setup|login]   check / install / log in to Tailscale
@@ -70,16 +75,18 @@ THEN:     archcast connect FRIEND_IP
 
 OPTIONS (default: from the settings file, which the GUI also uses):
   --port N          base UDP port, same on both sides (default 7001; uses N..N+7)
-  --fps N           frames per second (default 30)
-  --bitrate RATE    max video bitrate (default 4M)
-  --max-width N     downscale if wider (default 1920)
+  --fps N           frames per second, 1..240 (default 30)
+  --bitrate RATE    max video bitrate, up to 250M (default 4M)
+  --max-width N     downscale if wider (default 1920; 3840 = 4K)
   --encoder E       auto | cpu | nvenc | qsv | amf | vaapi (default auto: GPU if it works)
+  --codec C         h264 | hevc | av1 (default h264; hevc/av1 need half the bitrate)
   --monitor S       what to share (see `archcast sources`): auto, monitor:NAME (Linux DP-1,
                     Windows 0/1/...), window:ID, follow-cursor, follow-focus
   --region WxH+X+Y  Windows: share only this rectangle of the desktop
   --test-source     send a test pattern (and a beep) instead of the screen
   --no-audio        share/connect: don't send my computer's sound (default: send it)
   --no-share / --no-view   connect: start with sharing / watching off
+  --no-time-check   don't compare my clock with GitHub's HTTPS time before connecting
   --upnp            ask my router (UPnP) to forward the UDP ports while connected
   --latency MS|auto video buffer for retransmissions (default auto: ~4x the measured round trip,
                     min 80 ms; set e.g. 400 if the video stutters on a bad connection)
@@ -138,6 +145,31 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "doctor" => exit(doctor()),
+        "check" => {
+            let only = args.get(1).filter(|a| !a.starts_with('-')).cloned();
+            if let Some(k) = &only
+                && perf::find(k).is_none() {
+                exit(Err(format!("unknown profile '{k}'. Profiles: {}", perf::PROFILES.iter().map(|p| p.key).collect::<Vec<_>>().join(", "))))
+            } else {
+                if args.iter().any(|a| a == "--gui-child") {
+                    proc::set_gui_child();
+                }
+                proc::install_signal_handler();
+                let enc = Settings::load().encoder;
+                let caps = perf::check(only.as_deref(), &enc);
+                let me = caps.clone();
+                match perf::recommend(&me, Some(&caps), None) {
+                    Some(p) => eprintln!("[check] best profile for this PC (as sharer and viewer, connection not measured): {}", p.name),
+                    None => eprintln!("[check] no profile runs smoothly here; try a lower frame rate"),
+                }
+                proc::event("perf", &format!("caps {}", chat::hex(caps.to_text().as_bytes())));
+                exit(Ok(()))
+            }
+        }
+        "clock" => {
+            clock_check();
+            exit(Ok(()))
+        }
         "nat-test" => exit(nat_test_cmd(rest)),
         "sources" => {
             for c in source::list() {
@@ -209,11 +241,19 @@ fn parse(mode: Mode, args: &[String], mut s: Settings) -> Result<Run, String> {
             }
             "--max-width" => s.max_width = num(&val(a)?, a)?,
             "--encoder" => s.encoder = val(a)?,
+            "--codec" => {
+                let v = val(a)?;
+                if !["h264", "hevc", "h265", "av1"].contains(&v.to_ascii_lowercase().as_str()) {
+                    return Err(format!("--codec: use h264, hevc or av1, not '{v}'"));
+                }
+                s.codec = media::Codec::parse(&v).key().into();
+            }
             "--monitor" | "--output" | "--source" => s.monitor = val(a)?,
             "--region" => s.region = val(a)?,
             "--test-source" => s.test_source = true,
             "--no-audio" => s.audio = false,
             "--upnp" => s.upnp = true,
+            "--no-time-check" => s.time_sync = false,
             "--seconds" => r.seconds = Some(num(&val(a)?, a)?),
             "--out" => r.out = Some(val(a)?),
             "--gui-child" => r.gui_child = true,
@@ -224,11 +264,14 @@ fn parse(mode: Mode, args: &[String], mut s: Settings) -> Result<Run, String> {
             x => return Err(format!("unexpected argument '{x}'")),
         }
     }
-    if !(1..=120).contains(&s.fps) {
-        return Err("--fps must be 1..120".into());
+    if !(1..=media::MAX_FPS).contains(&s.fps) {
+        return Err(format!("--fps must be 1..{}", media::MAX_FPS));
     }
-    if !(1..=200).contains(&s.bitrate_mbit) {
-        return Err("--bitrate must be 1M..200M".into());
+    if !(1..=media::MAX_MBIT).contains(&s.bitrate_mbit) {
+        return Err(format!("--bitrate must be 1M..{}M", media::MAX_MBIT));
+    }
+    if !(320..=7680).contains(&s.max_width) {
+        return Err("--max-width must be 320..7680".into());
     }
     if !(1024..=65000).contains(&s.port) {
         return Err("--port must be 1024..65000".into());
@@ -291,6 +334,7 @@ fn run(r: Run) -> Result<(), String> {
         monitor: Some(s.monitor.clone()).filter(|x| !x.trim().is_empty()),
         region: Some(s.region.clone()).filter(|x| !x.trim().is_empty()),
         encoder: s.encoder.clone(),
+        codec: media::Codec::parse(&s.codec),
         test_source: s.test_source,
         latency_ms: s.latency_ms,
         seconds: r.seconds,
@@ -309,12 +353,17 @@ fn run(r: Run) -> Result<(), String> {
         config::fingerprint(&s.key)
     );
 
+    if s.time_sync && !s.test_source {
+        clock_check();
+    }
+
     // Opt-in: the router forwards the link's ports while we run (IPv4 only; IPv6 has no NAT).
     let port_map = (s.upnp && peer_ip.is_ipv4()).then(|| nat::PortMap::open(s.port, link::PORT_SLOTS, r.bind));
     let link = Link::start(LinkCfg { peer_ip, base_port: s.port, bind: r.bind, key: s.key.clone() }, flags)
         .map_err(|e| format!("cannot open the network link: {e}"))?;
     let (chat_tx, chat_cmds) = mpsc::channel::<String>();
-    let commands = r.gui_child.then(|| gui_commands(chat_tx));
+    let (ctl_tx, ctl_cmds) = mpsc::channel::<String>();
+    let commands = r.gui_child.then(|| gui_commands(chat_tx, ctl_tx));
 
     let mut recorded = false;
     thread::scope(|sc| {
@@ -323,6 +372,7 @@ fn run(r: Run) -> Result<(), String> {
         // always: the post-quantum key exchange that also keys the video and sound
         let (link_ref, key) = (&link, s.key.clone());
         sc.spawn(move || session_loop(link_ref, &key, chat_cmds));
+        sc.spawn(move || control::control_loop(link_ref, ctl_cmds));
         // CLI: quit once there is nothing left to do (record finished, video window closed in
         // `view` mode). GUI child: until the GUI says stop.
         loop {
@@ -357,9 +407,32 @@ fn run(r: Run) -> Result<(), String> {
     Ok(())
 }
 
+/// Compares this PC's clock with trusted HTTPS time; corrects archcast's own time if it is off.
+fn clock_check() {
+    match timesync::check_trusted() {
+        Ok((off, unc)) => {
+            timesync::set_correction(off);
+            if timesync::correction_ms() != 0 {
+                eprintln!(
+                    "[clock] this PC's clock is {} (checked over HTTPS, +/- {} ms); archcast uses the corrected time",
+                    timesync::describe(off),
+                    unc
+                );
+            } else {
+                eprintln!("[clock] this PC's clock is in sync (checked over HTTPS, +/- {unc} ms)");
+            }
+            proc::event("clock", &format!("{off} {unc}"));
+        }
+        Err(e) => {
+            eprintln!("[clock] could not check the time ({e}); using this PC's clock as it is");
+            proc::event("clock", "unknown");
+        }
+    }
+}
+
 /// GUI child: the GUI writes "share on|off" / "view on|off" lines to our stdin; closing stdin
 /// (Disconnect button, GUI exit or crash) stops everything.
-fn gui_commands(chat: mpsc::Sender<String>) -> mpsc::Receiver<(u8, bool)> {
+fn gui_commands(chat: mpsc::Sender<String>, ctl: mpsc::Sender<String>) -> mpsc::Receiver<(u8, bool)> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         for line in io::stdin().lock().lines() {
@@ -379,6 +452,10 @@ fn gui_commands(chat: mpsc::Sender<String>) -> mpsc::Receiver<(u8, bool)> {
                 }
                 l if l.starts_with("chat ") => {
                     let _ = chat.send(l["chat ".len()..].to_string());
+                    continue;
+                }
+                l if l.starts_with("ctl ") => {
+                    let _ = ctl.send(l["ctl ".len()..].to_string());
                     continue;
                 }
                 l if l.starts_with("source ") => {
@@ -650,6 +727,7 @@ fn doctor() -> Result<(), String> {
             monitor: None,
             region: None,
             encoder: "auto".into(),
+            codec: media::Codec::H264,
             test_source: false,
             latency_ms: 0,
             seconds: None,

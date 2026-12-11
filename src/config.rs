@@ -33,6 +33,8 @@ pub struct Settings {
     pub region: String,
     /// auto | cpu | nvenc | qsv | amf | vaapi
     pub encoder: String,
+    /// Video format: h264 | hevc | av1.
+    pub codec: String,
     pub test_source: bool,
     /// Video buffer (SRT latency) in ms; 0 = automatic from the measured round-trip time.
     pub latency_ms: u32,
@@ -48,6 +50,9 @@ pub struct Settings {
     pub chat_ttl: u32,
     /// Copied secrets leave the clipboard after this many seconds.
     pub clip_clear_s: u32,
+    /// Check this PC's clock against a trusted HTTPS time before connecting, and correct
+    /// archcast's own time if it is off (the system clock is never changed).
+    pub time_sync: bool,
     /// Diagnostics log: lowest level shown (error | warning | info | debug).
     pub log_level: String,
     /// Diagnostics log: lines kept in (encrypted) memory.
@@ -68,6 +73,7 @@ impl Default for Settings {
             monitor: String::new(),
             region: String::new(),
             encoder: "auto".into(),
+            codec: "h264".into(),
             test_source: false,
             latency_ms: 0,
             audio: true,
@@ -76,6 +82,7 @@ impl Default for Settings {
             ui_scale: 100,
             chat_ttl: 0,
             clip_clear_s: 30,
+            time_sync: true,
             log_level: "info".into(),
             log_max: 2000,
         }
@@ -125,6 +132,7 @@ impl Settings {
                 "monitor" | "output" => s.monitor = v,
                 "region" => s.region = v,
                 "encoder" => s.encoder = v,
+                "codec" => s.codec = crate::media::Codec::parse(&v).key().into(),
                 "test_source" => s.test_source = b,
                 "latency_ms" => s.latency_ms = v.parse().unwrap_or(s.latency_ms),
                 "settings_version" => version = v.parse().unwrap_or(1),
@@ -134,6 +142,7 @@ impl Settings {
                 "ui_scale" => s.ui_scale = v.parse::<u32>().map(|x| x.clamp(70, 200)).unwrap_or(s.ui_scale),
                 "chat_ttl" => s.chat_ttl = v.parse::<u32>().map(|x| x.min(86400)).unwrap_or(s.chat_ttl),
                 "clip_clear_s" => s.clip_clear_s = v.parse::<u32>().map(|x| x.clamp(5, 600)).unwrap_or(s.clip_clear_s),
+                "time_sync" => s.time_sync = b,
                 "log_level" => s.log_level = v,
                 "log_max" => s.log_max = v.parse::<u32>().map(|x| x.clamp(100, 20000)).unwrap_or(s.log_max),
                 _ => {}
@@ -150,8 +159,8 @@ impl Settings {
         format!(
             "# archcast settings (contains your shared key: keep this file private)\n\
              settings_version=2\npeer={}\nkey={}\nport={}\nshare={}\nview={}\nfps={}\nbitrate_mbit={}\nmax_width={}\n\
-             monitor={}\nregion={}\nencoder={}\ntest_source={}\nlatency_ms={}\naudio={}\nupnp={}\n\
-             theme={}\nui_scale={}\nchat_ttl={}\nclip_clear_s={}\nlog_level={}\nlog_max={}\n",
+             monitor={}\nregion={}\nencoder={}\ncodec={}\ntest_source={}\nlatency_ms={}\naudio={}\nupnp={}\n\
+             theme={}\nui_scale={}\nchat_ttl={}\nclip_clear_s={}\ntime_sync={}\nlog_level={}\nlog_max={}\n",
             self.peer.trim(),
             self.key.trim(),
             self.port,
@@ -163,6 +172,7 @@ impl Settings {
             self.monitor.trim(),
             self.region.trim(),
             self.encoder.trim(),
+            self.codec,
             b(self.test_source),
             self.latency_ms,
             b(self.audio),
@@ -171,6 +181,7 @@ impl Settings {
             self.ui_scale,
             self.chat_ttl,
             self.clip_clear_s,
+            b(self.time_sync),
             self.log_level,
             self.log_max
         )

@@ -731,16 +731,15 @@ fn sleep_until(end: Duration, closed: &impl Fn() -> bool) {
 mod tests {
     use super::*;
 
+    /// Random bytes built straight from the OS generator, no fixed starting buffer.
+    fn random<const N: usize>() -> [u8; N] {
+        std::array::from_fn(|_| getrandom::u32().unwrap() as u8)
+    }
+
     fn keys_pair() -> (LinkKeys, LinkKeys) {
-        let mut k = [[0u8; 32]; 2];
-        let mut iv = [[0u8; 12]; 2];
-        for b in k.iter_mut() {
-            getrandom::fill(b).unwrap();
-        }
-        for b in iv.iter_mut() {
-            getrandom::fill(b).unwrap();
-        }
-        (LinkKeys::new(7, &k[0], &k[1], iv[0], iv[1]), LinkKeys::new(7, &k[1], &k[0], iv[1], iv[0]))
+        let (k0, k1): ([u8; 32], [u8; 32]) = (random(), random());
+        let (iv0, iv1): ([u8; 12], [u8; 12]) = (random(), random());
+        (LinkKeys::new(7, &k0, &k1, iv0, iv1), LinkKeys::new(7, &k1, &k0, iv1, iv0))
     }
 
     fn pair() -> (Crypt, Crypt) {

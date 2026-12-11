@@ -177,6 +177,8 @@ jobs:
           $info -split "`n" | Where-Object { $_ -match 'Stream #' }
           if ($info -notmatch 'Video: h264') { throw "no video in the recording" }
           if ($info -notmatch 'Audio: opus') { throw "no sound (test beep) in the recording" }
+          # ffmpeg -i without an output always exits 1; the checks above passed.
+          exit 0
 
       - name: Real screen capture + encoder pick (informational, runner has no GPU)
         continue-on-error: true

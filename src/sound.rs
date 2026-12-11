@@ -97,6 +97,7 @@ pub fn choices() -> Vec<Pick> {
 // ---------------------------------------------------------------------------------------------
 
 /// One input of the mixer: interleaved f32 at its own rate / channel count.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct Input {
     pub rate: u32,
     pub channels: u16,
@@ -105,6 +106,7 @@ pub struct Input {
     pos: f64,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 impl Input {
     pub fn new(rate: u32, channels: u16, queue: Arc<Mutex<VecDeque<f32>>>) -> Input {
         Input { rate: rate.max(1), channels: channels.max(1), queue, pos: 0.0 }
@@ -143,13 +145,16 @@ impl Input {
 }
 
 /// Mixes inputs into one 48 kHz stereo queue, paced by the clock.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct Mixer {
     stop: Arc<AtomicBool>,
     pub queue: Arc<Mutex<VecDeque<f32>>>,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const MIX_RATE: u32 = 48_000;
 
+#[cfg_attr(not(windows), allow(dead_code))]
 impl Mixer {
     pub fn start(mut inputs: Vec<Input>, guards: Vec<Box<dyn Send>>) -> Mixer {
         let stop = Arc::new(AtomicBool::new(false));

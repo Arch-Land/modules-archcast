@@ -9,7 +9,8 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
-FFMPEG_URL=${FFMPEG_URL:-https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip}
+FFMPEG_URL=${FFMPEG_URL:-https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-03-12-48/ffmpeg-N-129473-g979c397ce7-win64-gpl-shared.zip}
+FFMPEG_SHA256=${FFMPEG_SHA256:-3c665c2032a2b5820c628fbb40472df695a12b0c769b7f289f6f45a58e46e84a}
 TARGET=x86_64-pc-windows-gnu
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 WORK="$ROOT/target/windows-on-linux"
@@ -30,6 +31,10 @@ if [ ! -f "$WORK/ffmpeg.zip" ]; then
   curl -fL --proto '=https' -o "$WORK/ffmpeg.zip.part" "$FFMPEG_URL"
   mv "$WORK/ffmpeg.zip.part" "$WORK/ffmpeg.zip"
 fi
+printf '%s  %s\n' "$FFMPEG_SHA256" "$WORK/ffmpeg.zip" | sha256sum --check --status || {
+  echo "ffmpeg ZIP SHA-256 verification failed"
+  exit 1
+}
 rm -rf "$WORK/raw" "$WORK/ffbundle" "$WORK/ffbundle.zip"
 unzip -q "$WORK/ffmpeg.zip" -d "$WORK/raw"
 BIN=$(find "$WORK/raw" -type d -name bin | head -1)

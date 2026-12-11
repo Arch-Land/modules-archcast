@@ -591,7 +591,7 @@ mod tests {
 
     #[test]
     fn hello_roundtrip() {
-        let k = config::link_key("a-shared-key");
+        let k = config::link_key(&config::new_key().unwrap());
         let p = encode_hello(&k, &h(FLAG_SHARE | FLAG_VIEW, 1000));
         match decode_hello(&k, &p, 1001) {
             Rx::Hello(got) => assert_eq!(got, h(FLAG_SHARE | FLAG_VIEW, 1000)),
@@ -601,9 +601,11 @@ mod tests {
 
     #[test]
     fn hello_wrong_key_tampered_stale() {
-        let k = config::link_key("a-shared-key");
+        let k = config::link_key(&config::new_key().unwrap());
         let p = encode_hello(&k, &h(1, 1000));
-        assert!(matches!(decode_hello(&config::link_key("other-key-123"), &p, 1000), Rx::BadKey));
+        let mut wrong_k = k;
+        wrong_k[0] ^= 1;
+        assert!(matches!(decode_hello(&wrong_k, &p, 1000), Rx::BadKey));
         let mut t = p;
         t[12] ^= 4; // flip a flag
         assert!(matches!(decode_hello(&k, &t, 1000), Rx::BadKey));
@@ -616,9 +618,10 @@ mod tests {
     #[test]
     fn loopback_link_end_to_end() {
         let base = 39000 + (std::process::id() % 1000) as u16 * 10;
+        let key = config::new_key().unwrap();
         let mk = |me: [u8; 4], peer: [u8; 4], flags| {
             Link::start(
-                LinkCfg { peer_ip: IpAddr::from(peer), base_port: base, bind: Some(IpAddr::from(me)), key: "test-key-123".into() },
+                LinkCfg { peer_ip: IpAddr::from(peer), base_port: base, bind: Some(IpAddr::from(me)), key: key.clone() },
                 flags,
             )
             .unwrap()

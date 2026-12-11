@@ -44,6 +44,18 @@ pub fn set_gui_child() {
     GUI_CHILD.store(true, Ordering::SeqCst);
 }
 
+pub fn gui_child() -> bool {
+    GUI_CHILD.load(Ordering::SeqCst)
+}
+
+/// Full path of a program found in PATH.
+#[allow(dead_code)] // used on Linux only
+pub fn which(prog: &str) -> Option<String> {
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).map(|d| d.join(prog)).find(|f| f.is_file()))?
+        .map(|f| f.display().to_string())
+}
+
 /// Machine-readable status line for the GUI ("@what value"); nothing in a terminal.
 pub fn event(what: &str, value: &str) {
     if GUI_CHILD.load(Ordering::SeqCst) {

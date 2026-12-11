@@ -1,226 +1,301 @@
 # archcast
 
-Direct, encrypted screen sharing between **two** PCs: Windows and/or Arch Linux (Hyprland and
-other wlroots compositors). One program does both, with a small window or from the command line.
+Direct, end-to-end encrypted screen sharing, sound and chat between **two** computers:
+Windows 11 and/or Arch Linux (Hyprland and other wlroots compositors). One program, with a
+window or from the command line. No accounts, no servers in the middle.
 
-- **Direct P2P:** no servers, no relays, no accounts. archcast punches through both home routers
-  itself, and the video goes straight from one PC to the other.
-- **Only you two:** you share one secret key. The connection only opens after the other side
-  proves it has that key, and the video is AES-256 encrypted with a value derived from it.
-  Packets from any other IP are dropped.
-- **Two-way:** both of you can share and watch at the same time over the same connection.
-- **With sound:** what you hear on your PC (all its sound output) goes along with your screen, in
-  sync. Turn it off with **Share my computer's sound** in the window or `--no-audio`.
-- **Uses the GPU when it can:** it tests the NVIDIA, Intel and AMD video encoders (NVENC, Quick
-  Sync, AMF on Windows; VAAPI, NVENC on Linux) and uses the first one that works, otherwise the
-  CPU (x264). On Windows it also captures through the GPU (Desktop Duplication).
-- **Least privilege:** archcast never asks for admin rights. Only the Windows MSI installer asks,
-  once, to install into Program Files and add a firewall exception.
+| | |
+|---|---|
+| **Private** | Every connection starts a fresh hybrid key exchange, **X25519 + ML-KEM-1024** (post-quantum, NIST FIPS 203), authenticated with a key only you two share. Video, sound and chat are encrypted by archcast (ChaCha20-Poly1305) before they leave the PC. Nothing is sent before the keys exist. |
+| **Direct** | archcast punches through both home routers itself; the stream goes straight from one PC to the other. When routers refuse, Tailscale (built-in setup) or UPnP can help. |
+| **Two-way, with sound** | Both of you can share and watch at once. The computer's sound goes along, in sync. |
+| **Fast** | Up to **4K and 240 fps**, in H.264, HEVC or AV1, with GPU encoding (NVENC, Quick Sync, AMF, VAAPI). **Quality profiles** are measured on both PCs and over your connection, and archcast names the bottleneck when one can't keep up. The encryption costs a tiny fraction of one CPU core, even at 300 Mbit/s. |
+| **Chat and secrets** | Encrypted chat with optional self-destruct, key rotation that wipes both sides, and secret sharing with a reveal button and automatic clipboard clearing. |
+| **Least privilege** | archcast never runs as administrator. Admin is asked only to install (MSI, Arch package, Tailscale). |
+
+## Contents
+
+- [Install](#install)
+- [First start: the shared key](#first-start-the-shared-key)
+- [Connect](#connect)
+- [What you share, and permission](#what-you-share-and-permission)
+- [Chat and secrets](#chat-and-secrets)
+- [Quality profiles and performance](#quality-profiles-and-performance)
+- [Clocks](#clocks)
+- [Settings](#settings)
+- [Logs and privacy](#logs-and-privacy)
+- [If it doesn't connect](#if-it-doesnt-connect) (Tailscale, UPnP, NAT test)
+- [Security design](#security-design)
+- [Updating](#updating)
+- [Command line](#command-line)
+- [Build, test, release](#build-test-release)
+- [Limits](#limits)
 
 ## Install
 
-Get the files from the latest **GitHub Release**. Both PCs need the **same archcast version**.
+Get the files from the latest **GitHub Release**. Both PCs need archcast **0.5 or newer**.
 
-**Windows:** everything is included (ffmpeg too); nothing else to install.
+**Windows 11** (ffmpeg included, nothing else to install):
 
-- `archcast-X.Y.Z-x64.msi`: installer. Asks for admin **once, to install only**: it puts the
-  files in Program Files and adds a Windows Firewall exception, so Windows never shows a
-  firewall prompt later. Adds Start menu and desktop shortcuts; uninstall from Settings > Apps.
-- `archcast-X.Y.Z-portable.exe`: no install and no admin; just run it. The first start unpacks the
-  bundled ffmpeg to `%LOCALAPPDATA%\archcast` (a few seconds, once). Windows may show its
-  firewall prompt the first time; allowing it is optional.
-- archcast is a normal Windows app: no console windows pop up (ffmpeg runs hidden); you only see
-  archcast's window and the video window.
+- `archcast-X.Y.Z-x64.msi`: installer. Asks for admin **once, to install only** (Program Files and
+  a Windows Firewall exception). Start menu and desktop shortcuts; uninstall from Settings > Apps.
+- `archcast-X.Y.Z-portable.exe`: no install, no admin. The first start unpacks the bundled ffmpeg
+  to `%LOCALAPPDATA%\archcast`. Windows may ask about the firewall once; allowing it is optional.
 
-**Arch Linux:** prebuilt package from the release, or build it from your clone:
+No console windows ever open; you see archcast's window and the video window.
+
+**Arch Linux:**
 
 ```bash
 sudo pacman -U archcast-X.Y.Z-1-x86_64.pkg.tar.zst
 ```
 
+or build the package from a clone:
+
 ```bash
 cd packaging/arch && makepkg -si
 ```
 
-Both pull in what is needed (ffmpeg, wf-recorder). `sudo pacman -R archcast` removes it.
-If your pacman requires signed local packages, see [Signed local packages](#signed-local-packages-arch).
+Dependencies (ffmpeg, wf-recorder) come along. For secret sharing install `wl-clipboard` too
+(and optionally `cliphist`). If your pacman requires signed local packages, see
+[Signed local packages](#signed-local-packages-arch).
 
-## First time: agree on a shared key
+## First start: the shared key
 
-Do this once. In the window it's the **New key** button and the key field; on the command line:
+Both PCs need the same **shared key**. It proves who is who; the encryption keys themselves are
+new for every connection.
 
-1. Each of you makes a key and sends it to the other privately (an end-to-end encrypted chat):
+1. Open **Settings > Privacy & security**. One of you clicks **Create a key**, then **Copy**
+   (the copy is kept out of clipboard history) and sends it through a private, end-to-end
+   encrypted channel.
+2. The other pastes it into the same field.
+3. Both compare the **check code** shown under the key. It is safe to read out loud and must be
+   identical.
 
-   ```bash
-   archcast key new
-   ```
+Command line: `archcast key new`, `archcast key set`, `archcast key show`.
 
-2. Agree on **one** of the two keys. Whoever uses the other person's key saves it:
-
-   ```bash
-   archcast key set
-   ```
-
-3. Both compare the **check code**. It is safe to read out loud; it must be the same on both PCs:
-
-   ```bash
-   archcast key show
-   ```
-
-The key is saved in `~/.config/archcast/settings.txt` (owner-only file) or
-`%APPDATA%\archcast\settings.txt`. To change keys later, repeat these steps.
+The key is stored in `~/.config/archcast/settings.txt` (readable by you only) or
+`%APPDATA%\archcast\settings.txt`.
 
 ## Connect
 
-**Window:** start `archcast` (Start menu / app launcher, or `archcast` with no arguments). Enter
-your friend's IP, tick **Share my screen** and/or **Watch friend's screen**, click **Connect**.
-Your friend does the same with your IP. The status turns green within about 5 to 30 seconds;
-the friend's screen opens in its own window. You can untick Share or Watch while connected.
-The window opens in a simple view; choose **Advanced view** for video quality, monitor, network,
-and diagnostic settings. Defaults work well for most connections.
+1. Start **archcast**.
+2. On **Home**, enter your friend's address: their public IP (https://ifconfig.me shows yours),
+   their local IP on the same network, or their Tailscale address (pick it from the
+   **From Tailscale** list).
+3. Choose **Share my screen** and/or **Watch my friend's screen**, and what to share.
+4. Click **Connect**. Your friend does the same with your address.
 
-**Command line:** one command, with your friend's public IP (https://ifconfig.me shows yours):
+Within about 5-30 seconds the status turns green. The **Status** card shows the round trip, what
+each side is doing, and the encryption: `end-to-end (X25519 + ML-KEM-1024, ChaCha20-Poly1305)`,
+the key number and a **safety code**. Both windows show the same safety code; if they don't,
+disconnect. Your friend's screen opens in its own window. Share and Watch can be switched while
+connected.
 
-```bash
-archcast connect FRIEND_IP
-```
+In the video window: `m` mutes your friend's sound, `9`/`0` change its volume, `f` toggles full
+screen. Closing it stops watching.
 
-That shares your screen and shows theirs. Your friend runs the same with your IP. Next time
-`archcast connect` alone reuses the last IP. Ctrl+C disconnects (your friend sees it at once).
+## What you share, and permission
 
-Only one direction:
+- When your friend wants to watch, archcast asks **"Share your screen?"** (each connection),
+  showing exactly what they will see. Nothing is captured before you say yes, and only while they
+  watch.
+- **What to share:** a monitor, one window, *follow my mouse* (the monitor the mouse is on) or
+  *follow the focused window*. Switching while connected keeps the video going.
+- **Hyprland:** windows are captured as their area on screen, so the window must be on a visible
+  workspace (archcast tells you if it isn't). If Hyprland's permission system is on
+  (`ecosystem:enforce_permissions`), allow wf-recorder when asked, or add
+  `permission = /usr/bin/wf-recorder, screencopy, allow` to hyprland.conf. A wrong monitor name is
+  reported with the list of connected monitors.
+- **Windows** has no system prompt for screen capture; archcast's own question is the safeguard.
 
-```bash
-archcast share FRIEND_IP
-```
+## Chat and secrets
 
-```bash
-archcast view FRIEND_IP
-```
+Open **Chat** while connected. The chat exists only for the connection: nothing is written to
+disk, and everything is destroyed when you disconnect.
 
-```bash
-archcast record FRIEND_IP --out their-screen.mkv
-```
+- **Self-destruct (opt-in):** choose 30 s, 5 min or 1 hour before sending (default in Settings).
+  The message disappears on both sides when its time is up.
+- **Rotate keys:** new keys immediately; every message is destroyed on **both** sides, and your
+  friend's side is forced to follow. The video and sound switch to the new keys without
+  stopping. **Ask to rotate** does the same once your friend accepts.
+- **Secrets** (passwords, keys, codes): switch to **Secret**, add a label, send. Secrets show as
+  `••••••••` until you click **Show**. **Copy** puts it on the clipboard and takes it off again
+  after 30 s (Settings), or at once with **Clear clipboard**.
+  - **Arch Linux (Wayland):** via `wl-copy`, marked sensitive where your wl-clipboard supports
+    it. Clearing empties the clipboard and the primary selection (only if they still hold the
+    secret) and deletes it from **cliphist**.
+  - **Windows 11:** the copy is excluded from the clipboard history (Win+V) and the cloud
+    clipboard. Clearing empties the clipboard if it still holds the secret. **Clear clipboard
+    history** empties the whole Windows clipboard history.
 
-Your screen is only captured while your friend is watching. Closing the video window stops
-watching. Your computer's sound is sent along (unless `--no-audio`); in the video window, `m`
-mutes your friend's sound and `9`/`0` change its volume.
+## Quality profiles and performance
 
-On Hyprland the first share asks once for screen capture: choose **Allow until the app exits**.
-With several monitors, pick one with `--monitor DP-1` (names from `hyprctl monitors`). On
-Windows `--monitor 1` picks the second monitor, or `--region 1920x1080+1920+0` a rectangle.
+**Settings > Video** lists profiles from light to heavy:
 
-### Options
+| Profile | Format | Bitrate |
+|---|---|---|
+| Desktop 1080p30 | H.264 | 6 Mbit/s |
+| Low bandwidth 1080p60 | AV1 | 8 Mbit/s |
+| Smooth 1080p60 | HEVC | 12 Mbit/s |
+| Competitive 1080p144 | HEVC | 30 Mbit/s |
+| Competitive 1080p240 | HEVC | 50 Mbit/s |
+| Sharp 1440p120 | HEVC | 40 Mbit/s |
+| 4K 60 | HEVC | 45 Mbit/s |
+| 4K 120 | HEVC | 80 Mbit/s |
+| 4K 240 (experimental) | HEVC | 150 Mbit/s |
 
-| option | meaning |
+Whether a profile works depends on both PCs and the connection, so archcast measures instead
+of guessing:
+
+1. **Run performance check** (both PCs, once; or `archcast check`): for every profile, how many
+   frames per second this PC's encoder and decoder really reach, and the display's refresh rate.
+2. Connect. Each PC sends its results to the other (end-to-end encrypted), so the sharer sees
+   whether the *viewer* can decode and display the profile.
+3. **Test connection speed** sends encrypted test data for 3 seconds and measures what arrives.
+
+Each profile is then marked **recommended**, **runs well** or **limited**, with the bottleneck named
+(e.g. "the viewer decodes only 90 fps", "the viewer's display shows only 144 Hz", "the connection
+carries 60 Mbit/s, this needs about 100"). You can still pick any profile or set the values by hand.
+
+Note: the video window decodes on the CPU. A 12th-gen Core i5 handles 1080p240 and 4K60 in
+HEVC; 4K120 and above may need the check to confirm.
+
+## Clocks
+
+The two PCs find each other on a schedule that changes every 12 seconds, so their clocks must
+agree within a few seconds. Before connecting, archcast reads the time from **GitHub over HTTPS**
+(the same server it uses for signed updates; TLS authenticates it, nothing about you is sent) and,
+if this PC's clock is off, uses the corrected time **itself**. The system clock is never changed,
+so no admin rights are needed. While connected, both PCs compare clocks over the encrypted link;
+the Home page shows both. Turn it off in Settings > Connection, or `--no-time-check`;
+`archcast clock` checks on demand.
+
+## Settings
+
+Saved automatically. Connection, video and sound settings apply at the next Connect.
+
+| Tab | What's there |
 |---|---|
-| `--encoder auto\|cpu\|nvenc\|qsv\|amf\|vaapi` | video encoder (default `auto`: the GPU if it works) |
-| `--fps 30` / `--bitrate 4M` / `--max-width 1920` | quality vs. upload bandwidth |
-| `--monitor M` / `--region WxH+X+Y` | which screen to share (see above) |
-| `--latency auto` | video buffer for retransmissions: `auto` (default) = about 4x the measured round trip, min 80 ms; or a fixed number of ms, e.g. `400` if the video stutters |
-| `--port 7001` | base UDP port, same on both PCs (uses 7001-7008) |
-| `--test-source` | send a test pattern and a beep instead of the screen and sound (connectivity check; the white bar and the beep come together when in sync) |
-| `--no-audio` | don't send my computer's sound (`share`/`connect`; setting `audio=0`) |
-| `--no-share` / `--no-view` | `connect` with one direction off at the start |
-| `--upnp` | ask my router (UPnP) to forward UDP 7001-7008 to this PC while connected (opt-in; setting `upnp=1`, GUI: *Open the ports on my router automatically*) |
+| General | theme (dark, light, system), size, reset to defaults (keeps the key and address) |
+| Connection | UDP port, UPnP, clock check, **Tailscale**: status, one-click install and login, your devices with **Use as friend** |
+| Video | quality profiles, performance check, connection speed test; encoder, format (H.264, HEVC, AV1), frames per second (up to 240), bitrate (up to 250 Mbit/s), max width (up to 3840), video buffer, test pattern |
+| Sound | share the computer's sound |
+| Privacy & security | shared key, chat self-destruct default, clipboard clearing time, how your data is protected |
+| Logging | log level, lines kept in memory, destroy the log now |
 
-Defaults come from the settings file, which the window also edits. `archcast --help` lists
-everything. `archcast doctor` (or **Check this PC** in the window) shows which tools and GPU
-encoders work, and whether your sound can be captured.
+## Logs and privacy
+
+The **Logs** page shows what archcast does (connection, capture, encoder, errors), with level
+filter and search.
+
+- Logs are **never written to disk**. Each line is encrypted in memory (ChaCha20-Poly1305) with a
+  random key that exists only while archcast runs, and is decrypted only to be shown.
+- The log is destroyed when the connection ends, when you close archcast, and at shutdown,
+  restart or logout. **Destroy the log now** in Settings does it at any time.
+- If a connection fails, the last error stays on the Home page after the log is destroyed.
+- **Copy** on the Logs page puts the shown lines on the clipboard as plain text (for a bug
+  report); avoid it if you don't need it.
+
+## If it doesn't connect
+
+1. Did you both click Connect, each with the **other's** address?
+2. **"different key"**: compare the check codes; agree on one key again.
+3. **"older archcast"**: both need 0.5 or newer.
+4. **Clocks** must agree within a few seconds; archcast checks and corrects its own time (see
+   [Clocks](#clocks)). If GitHub can't be reached, Tools > World clock shows UTC. On Windows, `tools/windows/use-arch-ntp.bat` points the clock at the Arch Linux
+   NTP pool (`restore-windows-ntp.bat` undoes it).
+5. **Tools > Test my connection** (or `archcast nat-test`) on both PCs: whether your router keeps
+   ports (hole punching works), changes them per destination ("symmetric" NAT), whether you are
+   behind your provider's NAT (CGNAT), and whether UPnP and IPv6 are available. It asks two public
+   STUN servers which address they see; they learn only your public IP.
+6. When the routers can't be punched through:
+   - **Tailscale** (recommended): **Settings > Connection > Install Tailscale**.
+     - *Arch Linux:* one polkit password prompt installs the package, starts `tailscaled` and
+       makes you its operator, so nothing about Tailscale needs root afterwards.
+     - *Windows 11:* installed with winget (Windows asks for permission once).
+     - Then **Log in** (your browser opens Tailscale's login page). Your friend joins your
+       tailnet (or you share your device with them), and you pick each other from
+       **From Tailscale**. archcast's own encryption stays on inside Tailscale.
+     - Command line: `archcast tailscale status|setup|login`.
+   - **UPnP** (opt-in, Settings > Connection): the router forwards UDP 7001-7008 while connected
+     (15-minute lease, renewed, removed on disconnect). Useless behind CGNAT.
+   - Forward UDP 7001-7008 by hand, or use **IPv6** if both have it.
+7. Behind two routers (provider modem + your own)? Try `ARCHCAST_PUNCH_TTL=4` on that side.
+8. Same port on both sides (Settings > Connection, default 7001)?
+
+## Security design
+
+**Identity.** The shared key (random, 32 characters) authenticates both the link and every key
+exchange. A stranger, or someone with a different key, never gets a connection. Packets from any
+other IP are dropped.
+
+**Session keys.** For every connection, and again at every rotation:
+
+1. One side sends an offer: an ephemeral X25519 public key and an ephemeral **ML-KEM-1024**
+   encapsulation key, tagged with HMAC-SHA256 under a key derived from the shared key, and time
+   stamped (offers older than 60 s are refused).
+2. The other side answers with its X25519 public key and the ML-KEM ciphertext, tagged the same
+   way and bound to the offer.
+3. Both run HKDF-SHA256 over both shared secrets (salted with the shared key, bound to the whole
+   transcript). An attacker must break **both** X25519 and ML-KEM-1024, and know the shared key,
+   to read anything. Ephemeral keys give forward secrecy: a stolen shared key does not unlock past
+   sessions.
+
+The handshake (about 1.6 KB per message) is split into pieces that fit any UDP path.
+
+**Traffic.** From those secrets: one key and one IV per direction for the chat, and one per
+direction for video and sound. Every packet is ChaCha20-Poly1305 with nonce = IV XOR counter;
+forged, replayed or old-key packets are dropped (128-packet replay window for media). Video
+inside also keeps SRT's AES-256 as a second layer. Nothing passes before the keys exist; a key
+rotation pauses packets for one round trip.
+
+**At rest.** Nothing but the settings file. Chat, secrets and logs live only in memory, are
+zeroized when destroyed, and logs are encrypted even there.
+
+**Updates.** Signed with the archcast release key (Ed25519); unsigned, altered or older releases
+are refused. See [Updating](#updating).
+
+**Privileges.** archcast runs as your user. Admin rights are requested only by installers.
+
+Report security issues as described in [SECURITY.md](SECURITY.md).
 
 ## Updating
 
-Click **Check for updates** in the window, or run:
+Click **About > Check for updates**, or:
 
 ```bash
 archcast update
 ```
 
-`archcast update --check` only tells you whether there is a newer version. Settings and the key
-are kept. Both PCs should update, since they need the same version.
+`archcast update --check` only checks. Settings and the key are kept; both PCs should update.
 
-What happens, security first:
+- archcast downloads the release's checksum list and its signature over HTTPS.
+- The signature must be valid for the **archcast release key** built into archcast; a release that
+  isn't signed with it, was altered, or is not newer (no downgrades) is refused before anything
+  is installed.
+- Only the needed file is downloaded and checked against the signed list.
+- **MSI:** the new MSI upgrades in place (Windows asks for admin for the installer). **Portable
+  exe:** replaces itself, no admin. **Arch package:** `sudo pacman -U` the verified package.
 
-- archcast downloads the release's checksum list and its signature from this repository's GitHub
-  Releases (HTTPS, with the operating system's own `curl`).
-- The signature must be valid for the **archcast release key**, whose public half is built into
-  archcast. Only the release workflow has the private half (a GitHub Actions secret). A release
-  that isn't signed with it, was altered, or is not newer than yours (no downgrades) is refused
-  before anything is installed.
-- It downloads only the file this installation needs and checks it against the signed list.
-- **MSI install:** runs the new MSI, which upgrades in place; Windows asks for admin once, for
-  the installer only. **Portable exe:** replaces itself next to the old exe, no admin.
-  **Arch package:** `sudo pacman -U` the verified package (sign it first if your pacman requires
-  signed local packages, see below). A source build is updated with `git pull` and a rebuild.
+### Release signing key (maintainers)
 
-Without `archcast update`, installing a newer MSI over the old one also upgrades in place.
-
-### Release signing key (maintainers, once)
-
-Before the first release, agree with the maintainers on one canonical Ed25519 release-signing key
-pair and who will keep its private half. Do not generate separate keys: the public half is built
-into archcast, so every release must be signed by the matching private half.
-
-The designated maintainer generates the key on their own PC, never in CI or a shared machine:
+The public half is in `packaging/release-signing.pub` and built into archcast; the private half
+is the repository secret `ARCHCAST_SIGNING_KEY`, used only by the release workflow. Never commit
+or send the private key. To create a replacement (only if lost or leaked), on a trusted PC:
 
 ```bash
 openssl genpkey -algorithm ed25519 -out archcast-release-signing.pem
 ```
 
-Derive the public half and have maintainers confirm it is the agreed key:
-
 ```bash
 openssl pkey -in archcast-release-signing.pem -pubout -outform DER | tail -c 32 | base64 > packaging/release-signing.pub
 ```
 
-Commit `packaging/release-signing.pub`, then add the **content** of
-`archcast-release-signing.pem` as the repository secret `ARCHCAST_SIGNING_KEY` (Settings > Secrets
-and variables > Actions). Do not commit or send the private key in chat; restrict access to the
-secret and keep an encrypted offline backup. The release workflow checks that the secret matches
-the committed public key and refuses to publish if it cannot produce a valid signature. If the
-private key is ever lost or leaked, agree on a replacement key pair and update the committed
-public key; copies built with the old key must then be updated by hand once.
+### Signed local packages (Arch)
 
-## If it doesn't connect
-
-1. Did you both click Connect / run the command, each with the **other's** public IP?
-2. **"different key"**: the check codes differ. Agree on one key again (see above).
-3. **"older archcast"**: install the same version on both PCs.
-4. Clocks must agree within about 2 seconds (normal internet time sync is fine). Compare the
-   clocks shown by `archcast doctor` or in the window (shown in UTC, the same in every time
-   zone). On Windows, `tools/windows/use-arch-ntp.bat` points the clock at the same NTP servers
-   as Arch Linux (it backs up the old settings; `restore-windows-ntp.bat` puts them back).
-5. **Run `archcast nat-test`** (or **Test my connection** in the window) on both PCs. It asks two
-   public STUN servers (Google, Cloudflare; they only learn your public IP) which address and
-   port they see, and tells you whether your router keeps ports (hole punching works), changes
-   them, or changes them per destination ("symmetric" NAT); whether your router is itself behind
-   your ISP's NAT (carrier-grade NAT, common on mobile and some home connections); whether UPnP
-   is available; and whether you have IPv6.
-6. Some routers can't be punched through. Without any relay, make **one** side reachable:
-   - **UPnP** (opt-in): `--upnp`, or *Open the ports on my router automatically (UPnP)* in the
-     advanced settings. While connected, the router forwards UDP `7001-7008` to this PC; the
-     forwards have a 15-minute lease, are renewed while archcast runs and removed when you
-     disconnect (if archcast is killed they expire by themselves). Useless behind carrier-grade
-     NAT (the test tells you).
-   - or forward UDP `7001-7008` to that PC by hand in the router's settings,
-   - or use **IPv6** if both of you have it: connect with each other's IPv6 address, no NAT at
-     all (only the firewalls: allow UDP `7001-7008`),
-   - or a VPN such as WireGuard/Tailscale/ZeroTier and those IPs (Tailscale and ZeroTier may fall
-     back to their own relay servers when they can't connect directly; the stream stays
-     end-to-end encrypted either way).
-7. Behind two routers (ISP modem plus your own router)? Try `ARCHCAST_PUNCH_TTL=4` on that side.
-8. Same port on both sides (`--port`, default 7001)?
-
-`ARCHCAST_DEBUG=1` prints the ffmpeg commands archcast runs. With `--test-source`,
-`ARCHCAST_TEST_CLOCK=1` stamps the sender's clock (ms) on the test pattern, to measure the delay
-by comparing with the viewer's clock; `ARCHCAST_TEST_IMPAIR=20:1` delays outgoing packets by
-20 ms and drops 1% (simulated bad connection). `ARCHCAST_TEST_STUN=host:port,...` and
-`ARCHCAST_TEST_SSDP=host:port` point the connection test and UPnP at fake servers.
-
-## Signed local packages (Arch)
-
-If `pacman -U` says *package missing required signature*, your `pacman.conf` requires signed
-local packages. Sign them with your own GPG key and trust that key once:
+If `pacman -U` says *package missing required signature*, sign the package with your own GPG key
+and trust that key once:
 
 ```bash
 gpg --export --armor YOUR_KEY_FINGERPRINT > /tmp/my-pacman-key.asc
@@ -235,53 +310,39 @@ sudo pacman-key --lsign-key YOUR_KEY_FINGERPRINT
 ```
 
 ```bash
-makepkg -f --sign --key YOUR_KEY_FINGERPRINT -si
-```
-
-For a downloaded package, check it against `SHA256SUMS.txt`, then sign it before installing:
-
-```bash
 gpg --detach-sign --local-user YOUR_KEY_FINGERPRINT archcast-X.Y.Z-1-x86_64.pkg.tar.zst
 ```
 
-## How it works
+## Command line
 
-```
-my ffmpeg (SRT listener) ─┐                                          ┌─ friend's ffplay (SRT caller)
-                          ├─ 127.0.0.1 ─ archcast ══ UDP, direct ══ archcast ─ 127.0.0.1 ─┤
-my ffplay (SRT caller)  ──┘                                          └─ friend's ffmpeg (SRT listener)
+```bash
+archcast connect FRIEND_IP
 ```
 
-- **Finding each other:** every 12 s both sides move to the next port in `7001..7008`, picked
-  from the clock, so they always try the same port at the same moment. In the first 3 s of each
-  window, packets go out with a small TTL: they open our own router but expire before reaching
-  the friend's (an early unsolicited packet would make that router remap the port).
-- **Proving the key:** the handshake packets carry an HMAC-SHA256 tag made with a key derived from
-  the shared key and the current 12-second window. The link opens only on a valid tag from the
-  friend's IP. A stranger, or a friend with a different key, never gets a link.
-- **Two channels, one link:** each packet carries a one-byte channel tag, so both directions share
-  the same punched port. The handshake packets double as keepalives and tell the other side what
-  you are doing (sharing, watching, streaming).
-- **Video:** SRT (AES-256, retransmissions, low latency) runs end-to-end between ffmpeg and ffplay.
-  Its passphrase is derived from the shared key, so the key itself never appears in a command
-  line or the process list.
-- **Low delay:** the video buffer is sized from the round-trip time the link measures (about
-  4x, min 80 ms), the encoder runs in zero-latency mode with a half-second rate buffer, nothing is
-  held back for stream analysis, and the player shows each frame as soon as it is decoded. Over
-  loopback the whole chain (capture, encode, encrypt, send, decode, display) measures about 200 ms;
-  over the internet add the one-way trip and the buffer.
-- **Sound:** Linux records the PulseAudio/PipeWire monitor of the default output (`pactl
-  get-default-sink` + `.monitor`); Windows records the default output device in WASAPI loopback
-  mode. archcast hands the sound to ffmpeg over a local socket, paced by the clock: gaps (nothing
-  playing) become silence and anything more than 30 ms behind is dropped, so the sound never
-  lags. Picture and sound are stamped with the same clock and go as Opus (low-delay mode, 10 ms
-  frames, 128 kb/s) in the same stream; the viewer plays both as soon as they arrive. If the sound
-  can't be captured, archcast says so once and sends video only.
-- **Encoding:** H.264, low-latency settings, a keyframe every 2 s so a lost packet heals quickly.
-  The first working encoder is picked by encoding a few test frames; if a GPU encoder fails
-  mid-session, the next stream uses the CPU.
+shares your screen and shows theirs (the video and sound are end-to-end encrypted exactly as in
+the window; the chat is window-only). Ctrl+C disconnects. One direction only: `archcast share`,
+`archcast view`, `archcast record FRIEND_IP --out file.mkv`.
 
-## Build from source
+| option | meaning |
+|---|---|
+| `--monitor S` | what to share: `auto`, `monitor:NAME` (Linux `DP-1`, Windows `0`, `1`…), `window:ID`, `follow-cursor`, `follow-focus` (`archcast sources` lists them) |
+| `--encoder auto\|cpu\|nvenc\|qsv\|amf\|vaapi` | video encoder (default: the first GPU encoder that works) |
+| `--fps 60` / `--bitrate 12M` / `--max-width 2560` | quality vs. upload (up to 240 fps, 250M, 3840) |
+| `--codec h264\|hevc\|av1` | video format (HEVC/AV1: about half the bitrate for the same picture) |
+| `--no-time-check` | don't compare the clock with GitHub's HTTPS time before connecting |
+| `--latency auto` | video buffer: about 4x the round trip (min 80 ms), or fixed ms |
+| `--port 7001` | base UDP port, same on both PCs (uses 7001-7008) |
+| `--no-audio` / `--no-share` / `--no-view` | turn parts off |
+| `--upnp` | ask the router to forward the ports while connected |
+| `--test-source` | test pattern and beep instead of screen and sound |
+
+Other commands: `archcast doctor` (check ffmpeg, capture, sound, GPU encoders),
+`archcast check [PROFILE]` (measure the quality profiles), `archcast clock`,
+`archcast nat-test`, `archcast tailscale status|setup|login`, `archcast sources`,
+`archcast key new|set|show`, `archcast update`. `archcast --help` lists everything.
+`ARCHCAST_DEBUG=1` prints the ffmpeg commands.
+
+## Build, test, release
 
 ```bash
 cargo build --release
@@ -291,8 +352,7 @@ cargo build --release
 cargo test
 ```
 
-The Windows MSI and portable exe can also be built on Arch Linux (cross-compiled with MinGW,
-MSI made by msitools' `wixl`; this MSI has no firewall exception):
+Windows builds on Arch Linux (MinGW cross-compile, MSI via msitools' `wixl`):
 
 ```bash
 sudo pacman -S --needed rustup mingw-w64-gcc msitools curl unzip zip
@@ -306,43 +366,23 @@ rustup target add x86_64-pc-windows-gnu
 ./packaging/windows/build-windows-on-linux.sh
 ```
 
-Sandboxed local test on Arch + Hyprland (share and record over the real link, inside a
-bubblewrap sandbox with only loopback networking; `ENCODER=cpu|vaapi` to force one):
-
-```bash
-sudo pacman -S --needed bubblewrap wf-recorder ffmpeg alacritty rust jq
-```
+Sandboxed end-to-end test on Arch + Hyprland (real link, bubblewrap, loopback only):
 
 ```bash
 ./run-test.sh
 ```
 
-## Making a release
-
-From the GitHub website: **Actions > build > Run workflow**, then pick:
-
-- `release-from-run` plus the run ID of a green build (the number in its URL): publishes that
-  run's files as release `v<version>` **without rebuilding**.
-- `build-and-release`: builds and tests everything, then publishes.
-- `build`: builds and tests only.
-
-The release has the MSI, the portable exe, the Arch package and `SHA256SUMS.txt`. The tag must
-match `version` in `Cargo.toml` and `pkgver` in `packaging/arch/PKGBUILD`; bump both for a new
-version. Pull requests are built once, right before merging: add the `run-ci` label.
+**Releases:** GitHub **Actions > build > Run workflow**: `build`, `build-and-release`, or
+`release-from-run` with the run ID of a green build (publishes without rebuilding). The tag must
+match `version` in `Cargo.toml` and `pkgver` in `packaging/arch/PKGBUILD`. Pull requests are
+built on demand: add the `run-ci` label.
 
 ## Limits
 
 - Exactly two people; no remote control.
-- Sound is what the whole PC plays (one app can't be picked); the default output device at the
-  time the stream starts. Changing the sound setting takes effect at the next Connect.
-- The viewer's sound output adds its own delay (typically 40-100 ms with ffplay); the sound can
-  arrive slightly after the picture.
-- Watching uses the CPU to decode (cheap for H.264). Hardware decoding is not used.
-- Linux sharing needs a wlroots compositor (Hyprland, Sway, ...); GNOME/KDE are not supported.
-- On Linux with a GPU encoder, `--max-width` is not applied (the screen is sent at full size).
-- From a Windows terminal the prompt returns at once (archcast is a GUI-subsystem exe); use
-  `start /wait archcast.exe ...` to wait for it.
-- The Windows builds ship ffmpeg (GPL, from BtbN/FFmpeg-Builds); its license is installed as
+- Sound is the whole PC's output (default device when the stream starts).
+- Linux sharing needs a wlroots compositor (Hyprland, Sway…); GNOME/KDE are not supported.
+- Watching decodes on the CPU: fine up to 1080p240 / 4K60 on current CPUs; run the check for more.
+- Protocol 3: archcast 0.5 does not talk to 0.4 or older.
+- The Windows builds ship ffmpeg (GPL, BtbN/FFmpeg-Builds); its license is installed as
   `FFMPEG-LICENSE.txt`.
-- Protocol version 2: archcast 0.2 and newer do not talk to 0.1.
-- `archcast update` needs this repository's releases to be public.

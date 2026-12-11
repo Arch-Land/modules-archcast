@@ -12,12 +12,21 @@
 //! * `gui`:    egui front-end; it runs this same program as `connect --gui-child`
 
 mod audio;
+mod chat;
+mod chatui;
+mod clipboard;
 mod config;
+mod control;
 mod gui;
 mod link;
 mod media;
 mod nat;
+mod perf;
 mod proc;
+mod seclog;
+mod source;
+mod tailscale;
+mod timesync;
 mod update;
 
 use config::Settings;
@@ -48,7 +57,11 @@ USAGE:
   archcast key set [KEY]           save the key my friend sent me (asks if KEY is omitted)
   archcast key show                show the saved key and its check code
   archcast doctor                  check tools, GPU encoders, clock
+  archcast check [PROFILE]         measure which quality profiles this PC can encode/decode
+  archcast clock                   compare this PC's clock with trusted HTTPS time
+  archcast sources                 list the monitors and windows I can share
   archcast nat-test [--port N]     test what my router does (can a direct connection work?)
+  archcast tailscale [status|setup|login]   check / install / log in to Tailscale
   archcast update [--check]        install the newest release in place (signature-checked)
   archcast --version
 
@@ -62,16 +75,18 @@ THEN:     archcast connect FRIEND_IP
 
 OPTIONS (default: from the settings file, which the GUI also uses):
   --port N          base UDP port, same on both sides (default 7001; uses N..N+7)
-  --fps N           frames per second (default 30)
-  --bitrate RATE    max video bitrate (default 4M)
-  --max-width N     downscale if wider (default 1920)
+  --fps N           frames per second, 1..240 (default 30)
+  --bitrate RATE    max video bitrate, up to 250M (default 4M)
+  --max-width N     downscale if wider (default 1920; 3840 = 4K)
   --encoder E       auto | cpu | nvenc | qsv | amf | vaapi (default auto: GPU if it works)
-  --monitor M       Linux: output name, e.g. DP-1 (hyprctl monitors)
-                    Windows: monitor number, 0 = first
+  --codec C         h264 | hevc | av1 (default h264; hevc/av1 need half the bitrate)
+  --monitor S       what to share (see `archcast sources`): auto, monitor:NAME (Linux DP-1,
+                    Windows 0/1/...), window:ID, follow-cursor, follow-focus
   --region WxH+X+Y  Windows: share only this rectangle of the desktop
   --test-source     send a test pattern (and a beep) instead of the screen
   --no-audio        share/connect: don't send my computer's sound (default: send it)
   --no-share / --no-view   connect: start with sharing / watching off
+  --no-time-check   don't compare my clock with GitHub's HTTPS time before connecting
   --upnp            ask my router (UPnP) to forward the UDP ports while connected
   --latency MS|auto video buffer for retransmissions (default auto: ~4x the measured round trip,
                     min 80 ms; set e.g. 400 if the video stutters on a bad connection)
@@ -130,7 +145,47 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "doctor" => exit(doctor()),
+        "check" => {
+            let only = args.get(1).filter(|a| !a.starts_with('-')).cloned();
+            if let Some(k) = &only
+                && perf::find(k).is_none() {
+                exit(Err(format!("unknown profile '{k}'. Profiles: {}", perf::PROFILES.iter().map(|p| p.key).collect::<Vec<_>>().join(", "))))
+            } else {
+                proc::install_signal_handler();
+                if args.iter().any(|a| a == "--gui-child") {
+                    proc::set_gui_child();
+                    // the window closed (stdin ends): stop measuring
+                    thread::spawn(|| {
+                        let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+                        proc::request_stop();
+                    });
+                }
+                let enc = Settings::load().encoder;
+                let caps = perf::check(only.as_deref(), &enc);
+                let me = caps.clone();
+                match perf::recommend(&me, Some(&caps), None) {
+                    Some(p) => eprintln!("[check] best profile for this PC (as sharer and viewer, connection not measured): {}", p.name),
+                    None => eprintln!("[check] no profile runs smoothly here; try a lower frame rate"),
+                }
+                proc::event("perf", &format!("caps {}", chat::hex(caps.to_text().as_bytes())));
+                exit(Ok(()))
+            }
+        }
+        "clock" => {
+            clock_check();
+            exit(Ok(()))
+        }
         "nat-test" => exit(nat_test_cmd(rest)),
+        "sources" => {
+            for c in source::list() {
+                println!("{:<28} {}", c.spec, c.label);
+            }
+            if let Some(h) = source::permission_hint() {
+                eprintln!("\n{h}");
+            }
+            ExitCode::SUCCESS
+        }
+        "tailscale" => exit(tailscale_cmd(rest)),
         "key" => exit(key_cmd(rest)),
         "update" => exit(update_cmd(rest)),
         "connect" | "share" | "view" | "record" => {
@@ -191,11 +246,19 @@ fn parse(mode: Mode, args: &[String], mut s: Settings) -> Result<Run, String> {
             }
             "--max-width" => s.max_width = num(&val(a)?, a)?,
             "--encoder" => s.encoder = val(a)?,
-            "--monitor" | "--output" => s.monitor = val(a)?,
+            "--codec" => {
+                let v = val(a)?;
+                if !["h264", "hevc", "h265", "av1"].contains(&v.to_ascii_lowercase().as_str()) {
+                    return Err(format!("--codec: use h264, hevc or av1, not '{v}'"));
+                }
+                s.codec = media::Codec::parse(&v).key().into();
+            }
+            "--monitor" | "--output" | "--source" => s.monitor = val(a)?,
             "--region" => s.region = val(a)?,
             "--test-source" => s.test_source = true,
             "--no-audio" => s.audio = false,
             "--upnp" => s.upnp = true,
+            "--no-time-check" => s.time_sync = false,
             "--seconds" => r.seconds = Some(num(&val(a)?, a)?),
             "--out" => r.out = Some(val(a)?),
             "--gui-child" => r.gui_child = true,
@@ -206,11 +269,14 @@ fn parse(mode: Mode, args: &[String], mut s: Settings) -> Result<Run, String> {
             x => return Err(format!("unexpected argument '{x}'")),
         }
     }
-    if !(1..=120).contains(&s.fps) {
-        return Err("--fps must be 1..120".into());
+    if !(1..=media::MAX_FPS).contains(&s.fps) {
+        return Err(format!("--fps must be 1..{}", media::MAX_FPS));
     }
-    if !(1..=200).contains(&s.bitrate_mbit) {
-        return Err("--bitrate must be 1M..200M".into());
+    if !(1..=media::MAX_MBIT).contains(&s.bitrate_mbit) {
+        return Err(format!("--bitrate must be 1M..{}M", media::MAX_MBIT));
+    }
+    if !(320..=7680).contains(&s.max_width) {
+        return Err("--max-width must be 320..7680".into());
     }
     if !(1024..=65000).contains(&s.port) {
         return Err("--port must be 1024..65000".into());
@@ -273,6 +339,7 @@ fn run(r: Run) -> Result<(), String> {
         monitor: Some(s.monitor.clone()).filter(|x| !x.trim().is_empty()),
         region: Some(s.region.clone()).filter(|x| !x.trim().is_empty()),
         encoder: s.encoder.clone(),
+        codec: media::Codec::parse(&s.codec),
         test_source: s.test_source,
         latency_ms: s.latency_ms,
         seconds: r.seconds,
@@ -291,16 +358,26 @@ fn run(r: Run) -> Result<(), String> {
         config::fingerprint(&s.key)
     );
 
+    if s.time_sync && !s.test_source {
+        clock_check();
+    }
+
     // Opt-in: the router forwards the link's ports while we run (IPv4 only; IPv6 has no NAT).
     let port_map = (s.upnp && peer_ip.is_ipv4()).then(|| nat::PortMap::open(s.port, link::PORT_SLOTS, r.bind));
     let link = Link::start(LinkCfg { peer_ip, base_port: s.port, bind: r.bind, key: s.key.clone() }, flags)
         .map_err(|e| format!("cannot open the network link: {e}"))?;
-    let commands = r.gui_child.then(gui_commands);
+    let (chat_tx, chat_cmds) = mpsc::channel::<String>();
+    let (ctl_tx, ctl_cmds) = mpsc::channel::<String>();
+    let commands = r.gui_child.then(|| gui_commands(chat_tx, ctl_tx));
 
     let mut recorded = false;
     thread::scope(|sc| {
         let sharer = (share || r.gui_child).then(|| sc.spawn(|| media::share_loop(&link, &m)));
         let viewer = (view || r.gui_child).then(|| sc.spawn(|| media::view_loop(&link, &m)));
+        // always: the post-quantum key exchange that also keys the video and sound
+        let (link_ref, key) = (&link, s.key.clone());
+        sc.spawn(move || session_loop(link_ref, &key, chat_cmds));
+        sc.spawn(move || control::control_loop(link_ref, ctl_cmds));
         // CLI: quit once there is nothing left to do (record finished, video window closed in
         // `view` mode). GUI child: until the GUI says stop.
         loop {
@@ -335,9 +412,32 @@ fn run(r: Run) -> Result<(), String> {
     Ok(())
 }
 
+/// Compares this PC's clock with trusted HTTPS time; corrects archcast's own time if it is off.
+fn clock_check() {
+    match timesync::reference_offset() {
+        Ok((off, unc)) => {
+            timesync::set_correction(off);
+            if timesync::correction_ms() != 0 {
+                eprintln!(
+                    "[clock] this PC's clock is {} (checked over HTTPS, +/- {} ms); archcast uses the corrected time",
+                    timesync::describe(off),
+                    unc
+                );
+            } else {
+                eprintln!("[clock] this PC's clock is in sync (checked over HTTPS, +/- {unc} ms)");
+            }
+            proc::event("clock", &format!("{off} {unc}"));
+        }
+        Err(e) => {
+            eprintln!("[clock] could not check the time ({e}); using this PC's clock as it is");
+            proc::event("clock", "unknown");
+        }
+    }
+}
+
 /// GUI child: the GUI writes "share on|off" / "view on|off" lines to our stdin; closing stdin
 /// (Disconnect button, GUI exit or crash) stops everything.
-fn gui_commands() -> mpsc::Receiver<(u8, bool)> {
+fn gui_commands(chat: mpsc::Sender<String>, ctl: mpsc::Sender<String>) -> mpsc::Receiver<(u8, bool)> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         for line in io::stdin().lock().lines() {
@@ -347,6 +447,26 @@ fn gui_commands() -> mpsc::Receiver<(u8, bool)> {
                 "share off" => (FLAG_SHARE, false),
                 "view on" => (FLAG_VIEW, true),
                 "view off" => (FLAG_VIEW, false),
+                "share allow" => {
+                    media::set_consent(true);
+                    continue;
+                }
+                "share deny" => {
+                    media::set_consent(false);
+                    continue;
+                }
+                l if l.starts_with("chat ") => {
+                    let _ = chat.send(l["chat ".len()..].to_string());
+                    continue;
+                }
+                l if l.starts_with("ctl ") => {
+                    let _ = ctl.send(l["ctl ".len()..].to_string());
+                    continue;
+                }
+                l if l.starts_with("source ") => {
+                    media::set_source(&l["source ".len()..]);
+                    continue;
+                }
                 _ => continue,
             };
             if tx.send(cmd).is_err() {
@@ -356,6 +476,127 @@ fn gui_commands() -> mpsc::Receiver<(u8, bool)> {
         proc::request_stop();
     });
     rx
+}
+
+/// The end-to-end session: post-quantum key exchange (keys for the video, sound and chat) and,
+/// for the GUI, the encrypted chat. Commands from the GUI (text is hex):
+/// `send <ttl> <hex>`, `secret <tag> <ttl> <hexlabel> <hexvalue>` (only the tag comes back), `rotate`, `ask-rotate`,
+/// `rotate-yes`, `rotate-no`. Reports `@chat ...` lines to the GUI only (never to a log).
+fn session_loop(link: &Link, key: &str, cmds: mpsc::Receiver<String>) {
+    use chat::{Out, hex, unhex};
+    let rx = link.chat_rx();
+    let mut c = chat::Chat::new(key);
+    while !proc::stopping() {
+        let mut out = Vec::new();
+        let open = link.peer().open;
+        while let Ok(p) = rx.try_recv() {
+            c.on_packet(&p, &mut out);
+        }
+        while let Ok(cmd) = cmds.try_recv() {
+            let mut w = cmd.split(' ');
+            let ttl = |x: Option<&str>| x.and_then(|t| t.parse::<u32>().ok()).unwrap_or(0).min(7 * 86400);
+            let sent = match w.next() {
+                Some("send") => {
+                    let t = ttl(w.next());
+                    let text = w.next().and_then(unhex).and_then(|b| String::from_utf8(b).ok());
+                    text.and_then(|x| c.send_text(&x, t, &mut out).map(|id| format!("mine text {id} {t} {}", hex(x.as_bytes()))))
+                }
+                Some("secret") => {
+                    // The window keeps the value it sent; only a tag comes back, never the secret.
+                    let tag = w.next().filter(|x| x.len() <= 16 && x.bytes().all(|b| b.is_ascii_digit())).unwrap_or("0");
+                    let t = ttl(w.next());
+                    let label = w.next().and_then(unhex).and_then(|b| String::from_utf8(b).ok());
+                    let value = w.next().and_then(unhex).map(zeroize::Zeroizing::new);
+                    let id = c.next_message_id();
+                    let sent = match (&label, value) {
+                        (Some(l), Some(v)) => c.send_secret(l, &v, t, &mut out),
+                        _ => false,
+                    };
+                    match (sent, label) {
+                        (true, Some(l)) => Some(format!("mine secret {id} {t} {} {tag}", hex(l.as_bytes()))),
+                        _ => {
+                            proc::event("chat", &format!("unsent {tag}"));
+                            None
+                        }
+                    }
+                }
+                Some("rotate") => {
+                    c.rotate(&mut out);
+                    Some(String::new())
+                }
+                Some("ask-rotate") => c.ask_rotation(&mut out).then(String::new),
+                Some("rotate-yes") => {
+                    c.answer_rotation(true, &mut out);
+                    Some(String::new())
+                }
+                Some("rotate-no") => {
+                    c.answer_rotation(false, &mut out);
+                    Some(String::new())
+                }
+                _ => Some(String::new()),
+            };
+            match sent {
+                Some(e) if !e.is_empty() => proc::event("chat", &e),
+                Some(_) => {}
+                None => proc::event("chat", "error not sent: the encrypted channel is not ready yet (or the message is too long)"),
+            }
+        }
+        if open {
+            c.tick(&mut out);
+        }
+        for o in out {
+            match o {
+                Out::Packet(p) => chat::split(p).iter().for_each(|f| link.send_chat(f)),
+                Out::Event(e) => {
+                    if e.starts_with("wipe ") {
+                        link.clear_keys(); // old keys destroyed; video pauses until the new ones
+                    } else if let Some(rest) = e.strip_prefix("ready ") {
+                        eprintln!("[secure] end-to-end keys ready (X25519 + ML-KEM-1024), keys #{rest}");
+                    }
+                    proc::event("chat", &e);
+                }
+            }
+        }
+        if let Some(k) = c.take_link_keys() {
+            link.set_keys(k);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn tailscale_cmd(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str).unwrap_or("status") {
+        "status" => {
+            let s = tailscale::status();
+            println!("Tailscale: {}", s.summary());
+            if !s.problem.is_empty() {
+                println!("  ({})", s.problem);
+            }
+            for p in &s.peers {
+                println!("  {:<24} {:<16} {:<8} {}", p.name, p.ip, p.os, if p.online { "online" } else { "offline" });
+            }
+            if s.running() {
+                println!("Connect with: archcast connect <friend's 100.x address>");
+            } else if !s.installed {
+                println!("Install it with: archcast tailscale setup");
+            }
+            Ok(())
+        }
+        "setup" => {
+            println!("This will run:");
+            for step in tailscale::setup_plan() {
+                println!("  - {step}");
+            }
+            let st = tailscale::status();
+            if !st.installed || st.state.is_empty() {
+                println!("{}", tailscale::install()?);
+            }
+            println!("{}", tailscale::login()?);
+            Ok(())
+        }
+        "login" => tailscale::login().map(|m| println!("{m}")),
+        x => Err(format!("unknown: {x} (archcast tailscale [status|setup|login])")),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -492,6 +733,7 @@ fn doctor() -> Result<(), String> {
             monitor: None,
             region: None,
             encoder: "auto".into(),
+            codec: media::Codec::H264,
             test_source: false,
             latency_ms: 0,
             seconds: None,

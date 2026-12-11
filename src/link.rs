@@ -13,13 +13,18 @@
 //! * The link only opens on a HELLO carrying an HMAC-SHA256 tag made with the shared key (and the
 //!   current time window): a stranger at the friend's IP, or a friend with a different key, never
 //!   gets a link. Packets from any other IP are dropped.
-//! * Both directions share one link: every packet carries a 1-byte channel tag. SRT (AES-256,
-//!   retransmissions) runs end-to-end between the ffmpeg/ffplay processes on top of it.
+//! * Both directions share one link: every packet carries a 1-byte channel tag. Video and sound
+//!   packets are encrypted end to end by archcast itself (ChaCha20-Poly1305 with per-epoch keys
+//!   from the post-quantum exchange in `chat`); nothing passes before those keys exist. SRT
+//!   (AES-256, retransmissions) runs between the ffmpeg/ffplay processes inside that, as a
+//!   second layer.
 //! * HELLOs double as keepalives and carry what each side is doing (sharing, watching, streaming),
 //!   so capture only starts when someone watches, and the video window opens only when there is
 //!   something to show. BYE makes the other side notice a clean exit at once.
 
 use crate::config;
+use chacha20poly1305::ChaCha20Poly1305;
+use chacha20poly1305::aead::{Aead, Payload};
 use crate::proc::event;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
@@ -44,7 +49,15 @@ const T_FROM_SHARER: u8 = 2;
 /// Packet from the sender's SRT caller (its viewer) -> goes to the receiver's listener.
 const T_FROM_VIEWER: u8 = 3;
 const T_BYE: u8 = 4;
-const MAGIC: &[u8; 3] = b"AC2";
+/// Chat packets: already encrypted and authenticated end to end by `chat`.
+const T_CHAT: u8 = 5;
+/// Control messages (hardware info, speed test, clock comparison), sealed with the same
+/// end-to-end keys as the video: nothing of it is readable or forgeable on the way.
+const T_CTRL: u8 = 6;
+/// Protocol 3 (0.5): video/sound encrypted by archcast with post-quantum session keys.
+const MAGIC: &[u8; 3] = b"AC3";
+/// 0.2-0.4: refused with a clear "update archcast" message.
+const MAGIC_OLD: &[u8; 3] = b"AC2";
 const HELLO_LEN: usize = 47;
 const TAG_AT: usize = 31;
 
@@ -54,8 +67,9 @@ pub const PORT_SLOTS: u16 = 8;
 const KEEPALIVE: Duration = Duration::from_secs(1);
 const LINK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// archcast's wall clock: the system clock, corrected if it was found to be off (see timesync).
 pub fn unix_now() -> Duration {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
+    crate::timesync::now()
 }
 
 fn punch_ttl() -> u32 {
@@ -105,13 +119,13 @@ enum Rx {
     Hello(Hello),
     /// Right format, wrong tag: the friend uses a different key.
     BadKey,
-    /// archcast 0.1.x punch packet.
+    /// An older archcast (0.1-0.4): incompatible.
     OldVersion,
     Other,
 }
 
 fn decode_hello(key: &[u8; 32], p: &[u8], now_window: u64) -> Rx {
-    if p == b"archcast-punch-v1" {
+    if p == b"archcast-punch-v1" || (p.len() == HELLO_LEN && &p[1..4] == MAGIC_OLD) {
         return Rx::OldVersion;
     }
     if p.len() != HELLO_LEN || !matches!(p[0], T_HELLO | T_BYE) || &p[1..4] != MAGIC {
@@ -152,6 +166,91 @@ impl Peer {
     }
 }
 
+/// Keys for the video and sound packets of one epoch, from the post-quantum key exchange in
+/// `chat`. One key and IV per direction; wiped from memory when dropped.
+pub struct LinkKeys {
+    epoch: u32,
+    send: [u8; 32],
+    recv: [u8; 32],
+    send_iv: [u8; 12],
+    recv_iv: [u8; 12],
+}
+
+impl LinkKeys {
+    pub fn new(epoch: u32, send: &[u8], recv: &[u8], send_iv: [u8; 12], recv_iv: [u8; 12]) -> LinkKeys {
+        LinkKeys { epoch, send: send.try_into().expect("32 bytes"), recv: recv.try_into().expect("32 bytes"), send_iv, recv_iv }
+    }
+}
+
+impl Drop for LinkKeys {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.send.zeroize();
+        self.recv.zeroize();
+        self.send_iv.zeroize();
+        self.recv_iv.zeroize();
+    }
+}
+
+/// Media header: kind u8 | epoch u32 | counter u64, authenticated as associated data.
+const MEDIA_HDR: usize = 13;
+const AEAD_TAG: usize = 16;
+
+/// End-to-end encryption of the video/sound packets: ChaCha20-Poly1305, nonce = IV XOR counter,
+/// replays and reordered duplicates dropped (128-packet window).
+struct Crypt {
+    keys: LinkKeys,
+    send: ChaCha20Poly1305,
+    recv: ChaCha20Poly1305,
+    counter: u64,
+    top: u64,
+    window: u128,
+}
+
+impl Crypt {
+    fn new(keys: LinkKeys) -> Crypt {
+        Crypt {
+            send: ChaCha20Poly1305::new_from_slice(&keys.send).expect("32-byte key"),
+            recv: ChaCha20Poly1305::new_from_slice(&keys.recv).expect("32-byte key"),
+            keys,
+            counter: 0,
+            top: 0,
+            window: 0,
+        }
+    }
+
+    fn seal(&mut self, kind: u8, msg: &[u8]) -> Vec<u8> {
+        self.counter += 1;
+        let mut p = Vec::with_capacity(MEDIA_HDR + msg.len() + AEAD_TAG);
+        p.push(kind);
+        p.extend(self.keys.epoch.to_be_bytes());
+        p.extend(self.counter.to_be_bytes());
+        let n = crate::chat::nonce(&self.keys.send_iv, self.counter);
+        let ct = self.send.encrypt(&n, Payload { msg, aad: &p }).expect("encrypt");
+        p.extend(ct);
+        p
+    }
+
+    fn open(&mut self, p: &[u8]) -> Option<Vec<u8>> {
+        if p.len() < MEDIA_HDR + AEAD_TAG || u32::from_be_bytes(p[1..5].try_into().ok()?) != self.keys.epoch {
+            return None;
+        }
+        let c = u64::from_be_bytes(p[5..13].try_into().ok()?);
+        if c == 0 || (c <= self.top && (self.top - c >= 128 || self.window & (1u128 << (self.top - c)) != 0)) {
+            return None; // replayed or too old
+        }
+        let n = crate::chat::nonce(&self.keys.recv_iv, c);
+        let pt = self.recv.decrypt(&n, Payload { msg: &p[MEDIA_HDR..], aad: &p[..MEDIA_HDR] }).ok()?;
+        if c > self.top {
+            let shift = c - self.top;
+            self.window = if shift >= 128 { 0 } else { self.window << shift };
+            self.top = c;
+        }
+        self.window |= 1u128 << (self.top - c);
+        Some(pt)
+    }
+}
+
 struct Shared {
     key: [u8; 32],
     nonce: [u8; 8],
@@ -166,6 +265,12 @@ struct Shared {
     peer_ts: Mutex<Option<(u32, Instant)>>,
     /// Smoothed round-trip time in ms (0 = not measured yet).
     rtt_ms: AtomicU32,
+    /// Where chat packets from the friend go.
+    chat: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
+    /// None until the key exchange is done: no video/sound passes without it.
+    crypt: Mutex<Option<Crypt>>,
+    /// Where control messages from the friend go (already decrypted and checked).
+    ctrl: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
 }
 
 impl Shared {
@@ -239,6 +344,9 @@ impl Link {
             epoch: Instant::now(),
             peer_ts: Mutex::new(None),
             rtt_ms: AtomicU32::new(0),
+            ctrl: Mutex::new(None),
+            chat: Mutex::new(None),
+            crypt: Mutex::new(None),
         });
         let share_port = UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
         let share_sock = UdpSocket::bind("127.0.0.1:0")?;
@@ -298,6 +406,60 @@ impl Link {
         }
     }
 
+    /// Chat packets from the friend arrive on the returned receiver.
+    pub fn chat_rx(&self) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *self.sh.chat.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    /// Sends one chat packet to the friend; dropped while the path is down (the chat resends).
+    pub fn send_chat(&self, p: &[u8]) {
+        if let Some((wan, to)) = &*self.sh.wan.lock().unwrap() {
+            let mut b = Vec::with_capacity(1 + p.len());
+            b.push(T_CHAT);
+            b.extend_from_slice(p);
+            let _ = wan.send_to(&b, *to);
+        }
+    }
+
+    /// Control messages from the friend arrive on the returned receiver.
+    pub fn ctrl_rx(&self) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *self.sh.ctrl.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    /// Sends one control message, end-to-end encrypted. False while there are no keys yet or
+    /// the path is down (nothing is ever sent in the clear).
+    pub fn send_ctrl(&self, msg: &[u8]) -> bool {
+        let Some(p) = self.sh.crypt.lock().unwrap().as_mut().map(|c| c.seal(T_CTRL, msg)) else { return false };
+        match &*self.sh.wan.lock().unwrap() {
+            Some((wan, to)) => {
+                wan_send(wan, &p, *to);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// New keys for the video and sound (a new epoch); the old ones are destroyed.
+    pub fn set_keys(&self, k: LinkKeys) {
+        *self.sh.crypt.lock().unwrap() = Some(Crypt::new(k));
+        self.sh.changed.notify_all();
+    }
+
+    /// Destroys the keys: video and sound stop until the next key exchange.
+    pub fn clear_keys(&self) {
+        *self.sh.crypt.lock().unwrap() = None;
+        self.sh.changed.notify_all();
+    }
+
+    /// True while video/sound can flow (end-to-end keys in place).
+    pub fn secure(&self) -> bool {
+        self.sh.crypt.lock().unwrap().is_some()
+    }
+
     /// Clean exit: tell the friend (BYE) and stop the threads.
     pub fn close(&self) {
         if self.sh.closed.swap(true, Ordering::SeqCst) {
@@ -332,8 +494,10 @@ fn pump_local(sock: UdpSocket, kind: u8, learn_app: bool, sh: Arc<Shared>) {
         if learn_app {
             *sh.view_app.lock().unwrap() = Some(src);
         }
+        // never in the clear: dropped until the end-to-end keys exist
+        let Some(p) = sh.crypt.lock().unwrap().as_mut().map(|c| c.seal(kind, &buf[1..n + 1])) else { continue };
         if let Some((wan, to)) = &*sh.wan.lock().unwrap() {
-            wan_send(wan, &buf[..n + 1], *to);
+            wan_send(wan, &p, *to);
         }
     }
 }
@@ -462,7 +626,7 @@ fn manager(cfg: LinkCfg, sh: Arc<Shared>, share_sock: UdpSocket, listener: Socke
                     warned_key = true;
                 }
                 Rx::OldVersion if !warned_old => {
-                    eprintln!("[link] {peer_ip} runs an older archcast (0.1.x). Both PCs need the same version.");
+                    eprintln!("[link] {peer_ip} runs an older archcast (0.4 or earlier). Both PCs need 0.5 or newer.");
                     event("link", "oldversion");
                     warned_old = true;
                 }
@@ -510,15 +674,33 @@ fn manager(cfg: LinkCfg, sh: Arc<Shared>, share_sock: UdpSocket, listener: Socke
                 continue; // only the friend may talk to us
             }
             match buf[0] {
-                T_FROM_SHARER => {
+                T_FROM_SHARER | T_FROM_VIEWER => {
+                    let Some(pt) = sh.crypt.lock().unwrap().as_mut().and_then(|c| c.open(&buf[..n])) else {
+                        continue; // forged, replayed, old keys, or no keys yet
+                    };
                     last_rx = Instant::now();
-                    if let Some(app) = *sh.view_app.lock().unwrap() {
-                        let _ = view_sock.send_to(&buf[1..n], app);
+                    if buf[0] == T_FROM_SHARER {
+                        if let Some(app) = *sh.view_app.lock().unwrap() {
+                            let _ = view_sock.send_to(&pt, app);
+                        }
+                    } else {
+                        let _ = share_sock.send_to(&pt, listener);
                     }
                 }
-                T_FROM_VIEWER => {
+                T_CTRL => {
+                    let Some(pt) = sh.crypt.lock().unwrap().as_mut().and_then(|c| c.open(&buf[..n])) else {
+                        continue;
+                    };
                     last_rx = Instant::now();
-                    let _ = share_sock.send_to(&buf[1..n], listener);
+                    if let Some(tx) = &*sh.ctrl.lock().unwrap() {
+                        let _ = tx.send(pt);
+                    }
+                }
+                T_CHAT => {
+                    last_rx = Instant::now();
+                    if let Some(tx) = &*sh.chat.lock().unwrap() {
+                        let _ = tx.send(buf[1..n].to_vec());
+                    }
                 }
                 _ => {
                     let Rx::Hello(h) = decode_hello(&sh.key, &buf[..n], unix_now().as_secs() / WINDOW_SECS) else {
@@ -585,6 +767,49 @@ fn sleep_until(end: Duration, closed: &impl Fn() -> bool) {
 mod tests {
     use super::*;
 
+    /// Random bytes built straight from the OS generator, no fixed starting buffer.
+    fn random<const N: usize>() -> [u8; N] {
+        std::array::from_fn(|_| getrandom::u32().unwrap() as u8)
+    }
+
+    fn keys_pair() -> (LinkKeys, LinkKeys) {
+        let (k0, k1): ([u8; 32], [u8; 32]) = (random(), random());
+        let (iv0, iv1): ([u8; 12], [u8; 12]) = (random(), random());
+        (LinkKeys::new(7, &k0, &k1, iv0, iv1), LinkKeys::new(7, &k1, &k0, iv1, iv0))
+    }
+
+    fn pair() -> (Crypt, Crypt) {
+        let (a, b) = keys_pair();
+        (Crypt::new(a), Crypt::new(b))
+    }
+
+    #[test]
+    fn media_packets_are_sealed_and_checked() {
+        let (mut a, mut b) = pair();
+        let p1 = a.seal(T_FROM_SHARER, b"video packet 1");
+        let p2 = a.seal(T_FROM_SHARER, b"video packet 2");
+        assert!(!p1.windows(5).any(|w| w == b"video"), "plaintext on the wire");
+        assert_eq!(b.open(&p2).as_deref(), Some(&b"video packet 2"[..]));
+        assert_eq!(b.open(&p1).as_deref(), Some(&b"video packet 1"[..]), "reordering is fine");
+        assert!(b.open(&p1).is_none(), "replay accepted");
+        let mut bad = a.seal(T_FROM_SHARER, b"x");
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(b.open(&bad).is_none(), "tampered packet accepted");
+        let mut other_epoch = a.seal(T_FROM_SHARER, b"x");
+        other_epoch[4] ^= 1;
+        assert!(b.open(&other_epoch).is_none());
+        for _ in 0..200 {
+            a.seal(T_FROM_SHARER, b"skip");
+        }
+        let late = p1.clone();
+        let newest = a.seal(T_FROM_SHARER, b"new");
+        assert!(b.open(&newest).is_some());
+        assert!(b.open(&late).is_none(), "far too old");
+        // my own packets reflected back do not decrypt (other direction's key)
+        let mine = a.seal(T_FROM_SHARER, b"me");
+        assert!(a.open(&mine).is_none());
+    }
+
     fn h(flags: u8, window: u64) -> Hello {
         Hello { kind: T_HELLO, nonce: [7; 8], flags, window, ts: 1234, echo: 99, hold: 7 }
     }
@@ -644,6 +869,15 @@ mod tests {
         let b_caller = UdpSocket::bind("127.0.0.1:0").unwrap();
         b_caller.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let mut got = [0u8; 64];
+        // no end-to-end keys yet: nothing passes
+        b_caller.send_to(b"too early", ("127.0.0.1", b.view_port)).unwrap();
+        a_listener.set_read_timeout(Some(Duration::from_millis(700))).unwrap();
+        assert!(a_listener.recv_from(&mut got).is_err(), "media passed without keys");
+        a_listener.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let (ka, kb) = keys_pair();
+        a.set_keys(ka);
+        b.set_keys(kb);
+        assert!(a.secure() && b.secure());
         b_caller.send_to(b"handshake", ("127.0.0.1", b.view_port)).unwrap();
         let (n, from) = a_listener.recv_from(&mut got).unwrap();
         assert_eq!(&got[..n], b"handshake");

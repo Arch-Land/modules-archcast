@@ -21,7 +21,9 @@ mod link;
 mod media;
 mod nat;
 mod proc;
+mod seclog;
 mod source;
+mod tailscale;
 mod update;
 
 use config::Settings;
@@ -54,6 +56,7 @@ USAGE:
   archcast doctor                  check tools, GPU encoders, clock
   archcast sources                 list the monitors and windows I can share
   archcast nat-test [--port N]     test what my router does (can a direct connection work?)
+  archcast tailscale [status|setup|login]   check / install / log in to Tailscale
   archcast update [--check]        install the newest release in place (signature-checked)
   archcast --version
 
@@ -145,6 +148,7 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        "tailscale" => exit(tailscale_cmd(rest)),
         "key" => exit(key_cmd(rest)),
         "update" => exit(update_cmd(rest)),
         "connect" | "share" | "view" | "record" => {
@@ -467,6 +471,41 @@ fn session_loop(link: &Link, key: &str, cmds: mpsc::Receiver<String>) {
             link.set_keys(k);
         }
         thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn tailscale_cmd(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str).unwrap_or("status") {
+        "status" => {
+            let s = tailscale::status();
+            println!("Tailscale: {}", s.summary());
+            if !s.problem.is_empty() {
+                println!("  ({})", s.problem);
+            }
+            for p in &s.peers {
+                println!("  {:<24} {:<16} {:<8} {}", p.name, p.ip, p.os, if p.online { "online" } else { "offline" });
+            }
+            if s.running() {
+                println!("Connect with: archcast connect <friend's 100.x address>");
+            } else if !s.installed {
+                println!("Install it with: archcast tailscale setup");
+            }
+            Ok(())
+        }
+        "setup" => {
+            println!("This will run:");
+            for step in tailscale::setup_plan() {
+                println!("  - {step}");
+            }
+            let st = tailscale::status();
+            if !st.installed || st.state.is_empty() {
+                println!("{}", tailscale::install()?);
+            }
+            println!("{}", tailscale::login()?);
+            Ok(())
+        }
+        "login" => tailscale::login().map(|m| println!("{m}")),
+        x => Err(format!("unknown: {x} (archcast tailscale [status|setup|login])")),
     }
 }
 

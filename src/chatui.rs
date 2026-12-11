@@ -9,8 +9,6 @@ use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
 const TTLS: &[(u32, &str)] = &[(0, "Keep"), (30, "30 s"), (300, "5 min"), (3600, "1 hour")];
-/// A copied secret is taken off the clipboard again after this long.
-const CLIP_CLEAR: Duration = Duration::from_secs(30);
 const MUTED: egui::Color32 = egui::Color32::from_rgb(150, 150, 150);
 
 struct Msg {
@@ -32,7 +30,6 @@ impl Drop for Msg {
     }
 }
 
-#[derive(Default)]
 pub struct ChatUi {
     msgs: Vec<Msg>,
     ready: bool,
@@ -48,6 +45,35 @@ pub struct ChatUi {
     secret_value: String,
     /// The secret I put on the clipboard, and when.
     copied: Option<(Zeroizing<String>, Instant)>,
+    /// A copied secret leaves the clipboard after this long (Settings).
+    clip_clear: Duration,
+    /// Default self-destruct time for new messages (Settings).
+    default_ttl: u32,
+    /// Friend's messages not seen yet (shown as a badge).
+    unread: usize,
+}
+
+impl Default for ChatUi {
+    fn default() -> Self {
+        ChatUi {
+            msgs: Vec::new(),
+            ready: false,
+            epoch: 0,
+            code: String::new(),
+            note: String::new(),
+            friend_asks: false,
+            asked: false,
+            input: String::new(),
+            ttl: 0,
+            secret_mode: false,
+            secret_label: String::new(),
+            secret_value: String::new(),
+            copied: None,
+            clip_clear: Duration::from_secs(30),
+            default_ttl: 0,
+            unread: 0,
+        }
+    }
 }
 
 fn text(h: &str) -> Zeroizing<String> {
@@ -55,6 +81,32 @@ fn text(h: &str) -> Zeroizing<String> {
 }
 
 impl ChatUi {
+    /// Settings: default self-destruct time and clipboard clearing delay.
+    pub fn configure(&mut self, default_ttl: u32, clip_clear_s: u32) {
+        if self.default_ttl != default_ttl {
+            self.default_ttl = default_ttl;
+            self.ttl = default_ttl;
+        }
+        self.clip_clear = Duration::from_secs(clip_clear_s.max(5) as u64);
+    }
+
+    /// Keys number and safety code while the encrypted channel is up.
+    pub fn security(&self) -> Option<(u32, &str)> {
+        self.ready.then_some((self.epoch, self.code.as_str()))
+    }
+
+    /// Messages from the friend not seen yet; `seen` marks them read.
+    pub fn unread(&mut self, seen: bool) -> usize {
+        if seen {
+            self.unread = 0;
+        }
+        self.unread
+    }
+
+    pub fn friend_asks(&self) -> bool {
+        self.friend_asks
+    }
+
     /// One `@chat` line from the background process.
     pub fn feed(&mut self, ev: &str) {
         let w: Vec<&str> = ev.split(' ').collect();
@@ -74,8 +126,12 @@ impl ChatUi {
                 self.epoch = num(1) as u32;
                 self.code = w.get(2).unwrap_or(&"").to_string();
             }
-            Some("text") if w.len() >= 5 => self.push(false, num(1), false, String::new(), text(w[4]), num(3) as u32),
+            Some("text") if w.len() >= 5 => {
+                self.unread += 1;
+                self.push(false, num(1), false, String::new(), text(w[4]), num(3) as u32)
+            }
             Some("secret") if w.len() >= 6 => {
+                self.unread += 1;
                 self.push(false, num(1), true, text(w[4]).to_string(), text(w[5]), num(3) as u32)
             }
             Some("mine") if w.len() >= 5 => {
@@ -108,13 +164,17 @@ impl ChatUi {
 
     /// The session ended: nothing of the chat survives it.
     pub fn reset(&mut self) {
+        let (ttl, clip) = (self.default_ttl, self.clip_clear);
         *self = ChatUi::default(); // the old one zeroizes and clears the clipboard on drop
+        self.default_ttl = ttl;
+        self.ttl = ttl;
+        self.clip_clear = clip;
     }
 
     /// Takes an expired (or, with `now`, any) copied secret off the clipboard.
     fn auto_clear(&mut self, now: bool) {
         if let Some((v, at)) = &self.copied
-            && (now || at.elapsed() >= CLIP_CLEAR) {
+            && (now || at.elapsed() >= self.clip_clear) {
                 let r = clipboard::clear_secret(v);
                 self.note = format!("Clipboard: {r}.");
                 self.copied = None;
@@ -132,8 +192,8 @@ impl ChatUi {
         ui.horizontal(|ui| {
             ui.strong("Chat");
             if self.ready {
-                ui.colored_label(egui::Color32::from_rgb(60, 180, 90), "🔒 encrypted")
-                    .on_hover_text("X25519 + ML-KEM-768 (post-quantum) key exchange, ChaCha20-Poly1305");
+                ui.colored_label(egui::Color32::from_rgb(60, 180, 90), "end-to-end encrypted")
+                    .on_hover_text("X25519 + ML-KEM-1024 (post-quantum) key exchange, ChaCha20-Poly1305");
             } else if connected {
                 ui.weak("setting up encryption… (your friend needs archcast 0.5 or newer)");
             } else {
@@ -166,7 +226,7 @@ impl ChatUi {
                 self.note = "Asked your friend to rotate the keys…".into();
             }
             if let Some((_, at)) = &self.copied {
-                let left = CLIP_CLEAR.saturating_sub(at.elapsed()).as_secs();
+                let left = self.clip_clear.saturating_sub(at.elapsed()).as_secs();
                 if ui.button(format!("Clear clipboard ({left} s)")).clicked() {
                     self.auto_clear(true);
                 }
@@ -217,31 +277,31 @@ impl ChatUi {
                         ui.colored_label(if m.mine { egui::Color32::from_rgb(90, 150, 230) } else { egui::Color32::from_rgb(60, 180, 90) }, who);
                         if m.ttl > 0 {
                             let left = (m.ttl as u64).saturating_sub(m.at.elapsed().as_secs());
-                            ui.colored_label(MUTED, format!("⏱ {left} s"));
+                            ui.colored_label(MUTED, format!("self-destructs in {left} s"));
                         }
                         if m.mine {
                             ui.colored_label(MUTED, match m.delivered {
                                 None => "sending…",
-                                Some(true) => "✔",
+                                Some(true) => "delivered",
                                 Some(false) => "not delivered",
                             });
                         }
                     });
                     if m.secret {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(format!("🔑 {}", if m.label.is_empty() { "secret" } else { &m.label }));
+                            ui.label(format!("Secret: {}", if m.label.is_empty() { "secret" } else { &m.label }));
                             if m.revealed {
                                 ui.monospace(m.body.as_str());
                             } else {
                                 ui.monospace("••••••••");
                             }
-                            let eye = if m.revealed { "🙈 Hide" } else { "👁 Show" };
+                            let eye = if m.revealed { "Hide" } else { "Show" };
                             if ui.small_button(eye).clicked() {
                                 m.revealed = !m.revealed;
                             }
                             if ui
                                 .small_button("Copy")
-                                .on_hover_text("Copies it (kept out of clipboard history); taken off the clipboard after 30 s")
+                                .on_hover_text("Copies it (kept out of clipboard history) and takes it off the clipboard again after a while (Settings)")
                                 .clicked()
                             {
                                 copy = Some(m.body.clone());
@@ -256,7 +316,7 @@ impl ChatUi {
                     self.auto_clear(true);
                     match clipboard::copy_secret(&v) {
                         Ok(()) => {
-                            self.note = "Copied. It leaves the clipboard in 30 s (or click Clear clipboard).".into();
+                            self.note = format!("Copied. It leaves the clipboard in {} s (or click Clear clipboard).", self.clip_clear.as_secs());
                             self.copied = Some((v, Instant::now()));
                         }
                         Err(e) => self.note = format!("Could not copy: {e}"),
@@ -267,7 +327,7 @@ impl ChatUi {
         ui.separator();
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.secret_mode, false, "Message");
-            ui.selectable_value(&mut self.secret_mode, true, "🔑 Secret");
+            ui.selectable_value(&mut self.secret_mode, true, "Secret");
             ui.weak("Self-destruct:");
             egui::ComboBox::from_id_salt("chat-ttl")
                 .selected_text(TTLS.iter().find(|t| t.0 == self.ttl).map_or("Keep", |t| t.1))

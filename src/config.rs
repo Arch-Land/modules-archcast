@@ -40,6 +40,18 @@ pub struct Settings {
     pub audio: bool,
     /// Ask the router (UPnP) to forward the link's UDP ports while connected. Opt-in.
     pub upnp: bool,
+    /// Window theme: dark | light | system.
+    pub theme: String,
+    /// Window zoom in percent.
+    pub ui_scale: u32,
+    /// Chat: default self-destruct time in seconds (0 = keep until disconnect).
+    pub chat_ttl: u32,
+    /// Copied secrets leave the clipboard after this many seconds.
+    pub clip_clear_s: u32,
+    /// Diagnostics log: lowest level shown (error | warning | info | debug).
+    pub log_level: String,
+    /// Diagnostics log: lines kept in (encrypted) memory.
+    pub log_max: u32,
 }
 
 impl Default for Settings {
@@ -60,6 +72,12 @@ impl Default for Settings {
             latency_ms: 0,
             audio: true,
             upnp: false,
+            theme: "dark".into(),
+            ui_scale: 100,
+            chat_ttl: 0,
+            clip_clear_s: 30,
+            log_level: "info".into(),
+            log_max: 2000,
         }
     }
 }
@@ -112,6 +130,12 @@ impl Settings {
                 "settings_version" => version = v.parse().unwrap_or(1),
                 "audio" => s.audio = b,
                 "upnp" => s.upnp = b,
+                "theme" if ["dark", "light", "system"].contains(&v.as_str()) => s.theme = v,
+                "ui_scale" => s.ui_scale = v.parse::<u32>().map(|x| x.clamp(70, 200)).unwrap_or(s.ui_scale),
+                "chat_ttl" => s.chat_ttl = v.parse::<u32>().map(|x| x.min(86400)).unwrap_or(s.chat_ttl),
+                "clip_clear_s" => s.clip_clear_s = v.parse::<u32>().map(|x| x.clamp(5, 600)).unwrap_or(s.clip_clear_s),
+                "log_level" => s.log_level = v,
+                "log_max" => s.log_max = v.parse::<u32>().map(|x| x.clamp(100, 20000)).unwrap_or(s.log_max),
                 _ => {}
             }
         }
@@ -126,7 +150,8 @@ impl Settings {
         format!(
             "# archcast settings (contains your shared key: keep this file private)\n\
              settings_version=2\npeer={}\nkey={}\nport={}\nshare={}\nview={}\nfps={}\nbitrate_mbit={}\nmax_width={}\n\
-             monitor={}\nregion={}\nencoder={}\ntest_source={}\nlatency_ms={}\naudio={}\nupnp={}\n",
+             monitor={}\nregion={}\nencoder={}\ntest_source={}\nlatency_ms={}\naudio={}\nupnp={}\n\
+             theme={}\nui_scale={}\nchat_ttl={}\nclip_clear_s={}\nlog_level={}\nlog_max={}\n",
             self.peer.trim(),
             self.key.trim(),
             self.port,
@@ -141,7 +166,13 @@ impl Settings {
             b(self.test_source),
             self.latency_ms,
             b(self.audio),
-            b(self.upnp)
+            b(self.upnp),
+            self.theme,
+            self.ui_scale,
+            self.chat_ttl,
+            self.clip_clear_s,
+            self.log_level,
+            self.log_max
         )
     }
 

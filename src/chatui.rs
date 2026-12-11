@@ -51,6 +51,9 @@ pub struct ChatUi {
     default_ttl: u32,
     /// Friend's messages not seen yet (shown as a badge).
     unread: usize,
+    /// Secrets I sent, by tag, until the session confirms them (the value never comes back).
+    pending: Vec<(u64, Zeroizing<String>)>,
+    next_tag: u64,
 }
 
 impl Default for ChatUi {
@@ -72,6 +75,8 @@ impl Default for ChatUi {
             clip_clear: Duration::from_secs(30),
             default_ttl: 0,
             unread: 0,
+            pending: Vec::new(),
+            next_tag: 0,
         }
     }
 }
@@ -136,8 +141,21 @@ impl ChatUi {
             }
             Some("mine") if w.len() >= 5 => {
                 let secret = w[1] == "secret";
-                let (label, body) = if secret { (text(w[4]).to_string(), text(w.get(5).unwrap_or(&""))) } else { (String::new(), text(w[4])) };
+                let (label, body) = if secret {
+                    let tag = w.get(5).and_then(|t| t.parse::<u64>().ok());
+                    let body = match self.pending.iter().position(|(t, _)| Some(*t) == tag) {
+                        Some(i) => self.pending.remove(i).1,
+                        None => Zeroizing::new(String::new()),
+                    };
+                    (text(w[4]).to_string(), body)
+                } else {
+                    (String::new(), text(w[4]))
+                };
                 self.push(true, num(2), secret, label, body, num(3) as u32);
+            }
+            Some("unsent") => {
+                let tag = w.get(1).and_then(|t| t.parse::<u64>().ok());
+                self.pending.retain(|(t, _)| Some(*t) != tag);
             }
             Some("delivered") | Some("failed") => {
                 let ok = w[0] == "delivered";
@@ -344,7 +362,10 @@ impl ChatUi {
             let go = ui.add_enabled(enabled && !self.secret_value.is_empty(), egui::Button::new("Send secret")).clicked()
                 || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
             if go && !self.secret_value.is_empty() && self.secret_value.len() <= MAX_SECRET && self.secret_label.len() <= MAX_LABEL {
-                let line = Zeroizing::new(format!("secret {} {} {}", self.ttl, hex(self.secret_label.as_bytes()), hex(self.secret_value.as_bytes())));
+                self.next_tag += 1;
+                let tag = self.next_tag;
+                self.pending.push((tag, Zeroizing::new(self.secret_value.clone())));
+                let line = Zeroizing::new(format!("secret {tag} {} {} {}", self.ttl, hex(self.secret_label.as_bytes()), hex(self.secret_value.as_bytes())));
                 send(&line);
                 self.secret_value.zeroize();
                 self.secret_label.clear();

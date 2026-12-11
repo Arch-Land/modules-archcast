@@ -398,7 +398,7 @@ fn gui_commands(chat: mpsc::Sender<String>) -> mpsc::Receiver<(u8, bool)> {
 
 /// The end-to-end session: post-quantum key exchange (keys for the video, sound and chat) and,
 /// for the GUI, the encrypted chat. Commands from the GUI (text is hex):
-/// `send <ttl> <hex>`, `secret <ttl> <hexlabel> <hexvalue>`, `rotate`, `ask-rotate`,
+/// `send <ttl> <hex>`, `secret <tag> <ttl> <hexlabel> <hexvalue>` (only the tag comes back), `rotate`, `ask-rotate`,
 /// `rotate-yes`, `rotate-no`. Reports `@chat ...` lines to the GUI only (never to a log).
 fn session_loop(link: &Link, key: &str, cmds: mpsc::Receiver<String>) {
     use chat::{Out, hex, unhex};
@@ -420,14 +420,21 @@ fn session_loop(link: &Link, key: &str, cmds: mpsc::Receiver<String>) {
                     text.and_then(|x| c.send_text(&x, t, &mut out).map(|id| format!("mine text {id} {t} {}", hex(x.as_bytes()))))
                 }
                 Some("secret") => {
+                    // The window keeps the value it sent; only a tag comes back, never the secret.
+                    let tag = w.next().filter(|x| x.len() <= 16 && x.bytes().all(|b| b.is_ascii_digit())).unwrap_or("0");
                     let t = ttl(w.next());
                     let label = w.next().and_then(unhex).and_then(|b| String::from_utf8(b).ok());
                     let value = w.next().and_then(unhex).map(zeroize::Zeroizing::new);
-                    match (label, value) {
-                        (Some(l), Some(v)) => c
-                            .send_secret(&l, &v, t, &mut out)
-                            .map(|id| format!("mine secret {id} {t} {} {}", hex(l.as_bytes()), hex(&v))),
+                    let id = match (&label, value) {
+                        (Some(l), Some(v)) => c.send_secret(l, &v, t, &mut out),
                         _ => None,
+                    };
+                    match (id, label) {
+                        (Some(id), Some(l)) => Some(format!("mine secret {id} {t} {} {tag}", hex(l.as_bytes()))),
+                        _ => {
+                            proc::event("chat", &format!("unsent {tag}"));
+                            None
+                        }
                     }
                 }
                 Some("rotate") => {

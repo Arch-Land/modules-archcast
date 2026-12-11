@@ -1,12 +1,14 @@
 //! Chat and secret sharing over the link, end-to-end encrypted with post-quantum keys.
 //!
-//! **Keys.** Each "epoch" starts with a fresh hybrid key exchange: X25519 + ML-KEM-768 (NIST
-//! FIPS 203). The chat key is HKDF-SHA256 over both shared secrets, salted with a key derived
+//! **Keys.** Each "epoch" starts with a fresh hybrid key exchange: X25519 + ML-KEM-1024 (NIST
+//! FIPS 203, the highest security level). The chat key is HKDF-SHA256 over both shared secrets, salted with a key derived
 //! from the shared key you agreed on, and bound to the whole exchange. Breaking it needs both
 //! the elliptic-curve and the lattice secret (safe even if one of them falls, including to a
 //! future quantum computer). The handshake is authenticated with the shared key (HMAC), so nobody
 //! without it can sit in the middle. Messages: ChaCha20-Poly1305, one key per direction,
-//! counter nonces, replays dropped.
+//! nonce = per-direction secret IV XOR message counter (as in TLS 1.3), replays dropped.
+//! The same exchange also gives the keys that encrypt the video and sound on the link (see
+//! `link::LinkKeys`), so everything rotates together.
 //!
 //! **Rotation.** Either side can rotate at any time: it starts a new epoch, the other side must
 //! follow (any authenticated offer for a newer epoch forces it), and BOTH sides destroy every
@@ -17,30 +19,36 @@
 //! was sent / received (the GUI does the deleting; this side keeps no copies once delivered).
 //!
 //! Wire format inside the link's chat channel (`T_CHAT`):
-//!   OFFER  = 1 | epoch u32 | time u64 | sid[8] | x25519 pub[32] | ML-KEM ek[1184] | tag[16]
-//!   ANSWER = 2 | epoch u32 | sid[8] | x25519 pub[32] | ML-KEM ct[1088] | tag[16]
+//!   OFFER  = 1 | epoch u32 | time u64 | sid[8] | x25519 pub[32] | ML-KEM ek[1568] | tag[16]
+//!   ANSWER = 2 | epoch u32 | sid[8] | x25519 pub[32] | ML-KEM ct[1568] | dropped sid[8] | tag[16]
 //!   DATA   = 3 | epoch u32 | dir u8 | counter u64 | AEAD(inner)            (header = AAD)
 //!   inner  = kind u8 | id u64 | body
+//!   FRAG   = 9 | id[4] | index u8 | count u8 | bytes   (offers and answers are larger than one
+//!            UDP packet can safely be: they travel in pieces and are checked once whole)
 
 use crate::config;
+use crate::link::LinkKeys;
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit};
 use hkdf::Hkdf;
-use ml_kem::{Ciphertext, Decapsulate, Encapsulate, Kem, KeyExport, MlKem768, TryKeyInit};
+use ml_kem::{Ciphertext, Decapsulate, Encapsulate, Kem, KeyExport, MlKem1024, TryKeyInit};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
 
-type DecapsulationKey = ml_kem::DecapsulationKey<MlKem768>;
-type EncapsulationKey = ml_kem::EncapsulationKey<MlKem768>;
+type DecapsulationKey = ml_kem::DecapsulationKey<MlKem1024>;
+type EncapsulationKey = ml_kem::EncapsulationKey<MlKem1024>;
 
 const P_OFFER: u8 = 1;
 const P_ANSWER: u8 = 2;
 const P_DATA: u8 = 3;
-const EK_LEN: usize = 1184;
-const CT_LEN: usize = 1088;
+const EK_LEN: usize = 1568;
+const CT_LEN: usize = 1568;
+const P_FRAG: u8 = 9;
+/// Largest piece sent: fits in one packet on any normal path (MTU 1280+).
+const FRAG_MAX: usize = 1000;
 const TAG: usize = 16;
 pub const OFFER_LEN: usize = 1 + 4 + 8 + 8 + 32 + EK_LEN + TAG;
 /// ... | the answerer's own offer id it gives up (zeros if none) | tag
@@ -98,8 +106,12 @@ pub struct Session {
     pub epoch: u32,
     send: ChaCha20Poly1305,
     recv: ChaCha20Poly1305,
-    /// 0 = I offered, 1 = I answered (nonces never collide between the two directions)
+    send_iv: [u8; 12],
+    recv_iv: [u8; 12],
+    /// 0 = I offered, 1 = I answered: tells my own packets from the friend's
     dir: u8,
+    /// Keys for the video/sound on the link, handed over once.
+    link: Option<LinkKeys>,
     counter: u64,
     seen: HashSet<u64>,
     /// Same on both PCs: shown so the users can compare it if they want.
@@ -112,15 +124,23 @@ fn derive(psk: &[u8; 32], ss_x: &[u8], ss_pq: &[u8], offer: &[u8], answer_head: 
     ikm.extend_from_slice(ss_pq);
     let transcript = Sha256::new().chain_update(offer).chain_update(answer_head).finalize();
     let hk = Hkdf::<Sha256>::new(Some(psk), &ikm);
-    let mut okm = Zeroizing::new([0u8; 68]);
-    hk.expand_multi_info(&[b"archcast/v2/chat-keys", &transcript], &mut okm[..]).expect("68 bytes is a valid length");
-    let (a, b) = (&okm[..32], &okm[32..64]);
-    let (send, recv) = if offerer { (a, b) } else { (b, a) };
-    let code = okm[64..68].iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let mut okm = Zeroizing::new(vec![0u8; OKM_LEN]);
+    hk.expand_multi_info(&[b"archcast/v3/session-keys", &transcript], &mut okm[..]).expect("valid HKDF length");
+    // offerer -> answerer half, answerer -> offerer half: (key 32 | iv 12) for chat, then link
+    let part = |at: usize| -> (&[u8], &[u8]) { (&okm[at..at + 32], &okm[at + 32..at + 44]) };
+    let (c_ab, c_ba, l_ab, l_ba) = (part(0), part(44), part(88), part(132));
+    let ((cs, csi), (cr, cri)) = if offerer { (c_ab, c_ba) } else { (c_ba, c_ab) };
+    let ((ls, lsi), (lr, lri)) = if offerer { (l_ab, l_ba) } else { (l_ba, l_ab) };
+    let code = okm[176..180].iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let arr = |b: &[u8]| -> [u8; 12] { b.try_into().expect("12 bytes") };
+    let link = LinkKeys::new(epoch, ls, lr, arr(lsi), arr(lri));
     Session {
         epoch,
-        send: ChaCha20Poly1305::new_from_slice(send).expect("32-byte key"),
-        recv: ChaCha20Poly1305::new_from_slice(recv).expect("32-byte key"),
+        send: ChaCha20Poly1305::new_from_slice(cs).expect("32-byte key"),
+        recv: ChaCha20Poly1305::new_from_slice(cr).expect("32-byte key"),
+        send_iv: arr(csi),
+        recv_iv: arr(cri),
+        link: Some(link),
         dir: if offerer { 0 } else { 1 },
         counter: 0,
         seen: HashSet::new(),
@@ -128,10 +148,15 @@ fn derive(psk: &[u8; 32], ss_x: &[u8], ss_pq: &[u8], offer: &[u8], answer_head: 
     }
 }
 
-fn nonce(dir: u8, counter: u64) -> chacha20poly1305::Nonce {
-    let mut n = [0u8; 12];
-    n[0] = dir;
-    n[4..].copy_from_slice(&counter.to_be_bytes());
+/// Bytes of key material per epoch: 4 x (key 32 + IV 12) + safety code 4.
+const OKM_LEN: usize = 4 * 44 + 4;
+
+/// Per-message nonce: the secret per-direction IV with the counter XORed into its last 8 bytes.
+pub fn nonce(iv: &[u8; 12], counter: u64) -> chacha20poly1305::Nonce {
+    let mut n = *iv;
+    for (b, c) in n[4..].iter_mut().zip(counter.to_be_bytes()) {
+        *b ^= c;
+    }
     n.into()
 }
 
@@ -158,7 +183,7 @@ impl Drop for Keys {
 
 fn make_offer(keys: &Keys, epoch: u32) -> Pending {
     let x = StaticSecret::from(random::<32>());
-    let (dk, ek) = MlKem768::generate_keypair();
+    let (dk, ek) = MlKem1024::generate_keypair();
     let sid = random::<8>();
     let mut o = Vec::with_capacity(OFFER_LEN);
     o.push(P_OFFER);
@@ -225,7 +250,7 @@ fn finish(keys: &Keys, mine: &Pending, p: &[u8]) -> Option<(Session, [u8; 8])> {
         return None;
     }
     let their_x: [u8; 32] = p[13..45].try_into().ok()?;
-    let ct = Ciphertext::<MlKem768>::try_from(&p[45..45 + CT_LEN]).ok()?;
+    let ct = Ciphertext::<MlKem1024>::try_from(&p[45..45 + CT_LEN]).ok()?;
     let ss_pq = mine.dk.decapsulate(&ct);
     let ss_x = mine.x.diffie_hellman(&PublicKey::from(their_x));
     if !ss_x.was_contributory() {
@@ -233,6 +258,13 @@ fn finish(keys: &Keys, mine: &Pending, p: &[u8]) -> Option<(Session, [u8; 8])> {
     }
     let dropped: [u8; 8] = p[45 + CT_LEN..53 + CT_LEN].try_into().ok()?;
     Some((derive(&keys.salt, ss_x.as_bytes(), ss_pq.as_slice(), &mine.offer, head, true, mine.epoch), dropped))
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.send_iv.zeroize();
+        self.recv_iv.zeroize();
+    }
 }
 
 impl Session {
@@ -243,7 +275,7 @@ impl Session {
         h.extend(self.epoch.to_be_bytes());
         h.push(self.dir);
         h.extend(self.counter.to_be_bytes());
-        let ct = self.send.encrypt(&nonce(self.dir, self.counter), Payload { msg: inner, aad: &h }).expect("encrypt");
+        let ct = self.send.encrypt(&nonce(&self.send_iv, self.counter), Payload { msg: inner, aad: &h }).expect("encrypt");
         h.extend(ct);
         h
     }
@@ -254,7 +286,7 @@ impl Session {
             return None;
         }
         let counter = u64::from_be_bytes(p[6..14].try_into().ok()?);
-        let pt = self.recv.decrypt(&nonce(p[5], counter), Payload { msg: &p[14..], aad: &p[..14] }).ok()?;
+        let pt = self.recv.decrypt(&nonce(&self.recv_iv, counter), Payload { msg: &p[14..], aad: &p[..14] }).ok()?;
         if !self.seen.insert(counter) {
             return None; // replay (or our own retransmission arriving twice)
         }
@@ -296,6 +328,37 @@ pub struct Chat {
     /// Offers of the friend that lost to mine when both offered at once: late copies of them
     /// must not look like a restart.
     lost: Vec<[u8; 8]>,
+    /// Pieces of offers/answers still being collected.
+    frags: Vec<Frag>,
+}
+
+struct Frag {
+    id: [u8; 4],
+    parts: Vec<Option<Vec<u8>>>,
+    at: Instant,
+}
+
+/// Splits a packet that is too large for one UDP datagram into FRAG pieces.
+pub fn split(p: Vec<u8>) -> Vec<Vec<u8>> {
+    if p.len() <= FRAG_MAX {
+        return vec![p];
+    }
+    let id = random::<4>();
+    let chunks: Vec<&[u8]> = p.chunks(FRAG_MAX).collect();
+    let n = chunks.len() as u8;
+    chunks
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let mut f = Vec::with_capacity(7 + c.len());
+            f.push(P_FRAG);
+            f.extend(id);
+            f.push(i as u8);
+            f.push(n);
+            f.extend_from_slice(c);
+            f
+        })
+        .collect()
 }
 
 const RESEND: Duration = Duration::from_millis(700);
@@ -327,6 +390,7 @@ impl Chat {
             asked_rotation: false,
             answered: None,
             lost: Vec::new(),
+            frags: Vec::new(),
         }
     }
 
@@ -397,6 +461,13 @@ impl Chat {
     /// A packet from the friend's chat channel.
     pub fn on_packet(&mut self, p: &[u8], out: &mut Vec<Out>) {
         match p.first() {
+            Some(&P_FRAG) => {
+                if let Some(whole) = self.collect(p)
+                    && whole.first() != Some(&P_FRAG)
+                {
+                    self.on_packet(&whole, out);
+                }
+            }
             Some(&P_OFFER) => {
                 let Some(o) = check_offer(&self.keys, p) else { return };
                 if let Some((sid, a)) = &self.answered
@@ -455,6 +526,43 @@ impl Chat {
             }
             _ => {}
         }
+    }
+
+    /// Collects FRAG pieces; returns the packet once all pieces are in. Bounded: at most 4
+    /// packets in progress, 4 pieces each, forgotten after 10 s (the whole is authenticated
+    /// afterwards, so junk pieces only cost a little memory).
+    fn collect(&mut self, p: &[u8]) -> Option<Vec<u8>> {
+        if p.len() < 8 || p.len() > 7 + FRAG_MAX {
+            return None;
+        }
+        let id: [u8; 4] = p[1..5].try_into().ok()?;
+        let (i, n) = (p[5] as usize, p[6] as usize);
+        if !(2..=4).contains(&n) || i >= n {
+            return None;
+        }
+        self.frags.retain(|f| f.at.elapsed() < Duration::from_secs(10));
+        let pos = match self.frags.iter().position(|f| f.id == id) {
+            Some(x) if self.frags[x].parts.len() == n => x,
+            Some(_) => return None,
+            None => {
+                if self.frags.len() >= 4 {
+                    self.frags.remove(0);
+                }
+                self.frags.push(Frag { id, parts: vec![None; n], at: Instant::now() });
+                self.frags.len() - 1
+            }
+        };
+        self.frags[pos].parts[i] = Some(p[7..].to_vec());
+        if self.frags[pos].parts.iter().any(Option::is_none) {
+            return None;
+        }
+        let f = self.frags.remove(pos);
+        Some(f.parts.into_iter().flatten().flatten().collect())
+    }
+
+    /// The keys for the video and sound of the current epoch, once (the link keeps them).
+    pub fn take_link_keys(&mut self) -> Option<LinkKeys> {
+        self.session.as_mut()?.link.take()
     }
 
     fn on_inner(&mut self, inner: &[u8], out: &mut Vec<Out>) {
@@ -567,13 +675,22 @@ impl Chat {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// A random shared key per test (each test runs on its own thread).
+        static KEY: String = crate::config::new_key().unwrap();
+    }
+
+    fn test_key() -> String {
+        KEY.with(|k| k.clone())
+    }
+
     fn pump(a: &mut Chat, b: &mut Chat, out_a: Vec<Out>) -> (Vec<String>, Vec<String>) {
         // deliver a's packets to b, b's replies back to a, until quiet; collect events
         let (mut ev_a, mut ev_b) = (Vec::new(), Vec::new());
         let mut to_b: Vec<Vec<u8>> = Vec::new();
         for o in out_a {
             match o {
-                Out::Packet(p) => to_b.push(p),
+                Out::Packet(p) => to_b.extend(split(p)),
                 Out::Event(e) => ev_a.push(e),
             }
         }
@@ -584,7 +701,7 @@ mod tests {
                 b.on_packet(&p, &mut o);
                 for x in o {
                     match x {
-                        Out::Packet(p) => to_a.push(p),
+                        Out::Packet(p) => to_a.extend(split(p)),
                         Out::Event(e) => ev_b.push(e),
                     }
                 }
@@ -594,7 +711,7 @@ mod tests {
                 a.on_packet(&p, &mut o);
                 for x in o {
                     match x {
-                        Out::Packet(p) => to_b.push(p),
+                        Out::Packet(p) => to_b.extend(split(p)),
                         Out::Event(e) => ev_a.push(e),
                     }
                 }
@@ -607,7 +724,7 @@ mod tests {
     }
 
     fn connected() -> (Chat, Chat) {
-        let (mut a, mut b) = (Chat::new("shared-key-123"), Chat::new("shared-key-123"));
+        let (mut a, mut b) = (Chat::new(&test_key()), Chat::new(&test_key()));
         let (mut o, mut ob) = (Vec::new(), Vec::new());
         b.tick(&mut ob); // both offer at once; the lower session id wins
         a.tick(&mut o);
@@ -650,7 +767,7 @@ mod tests {
         b.on_packet(p, &mut again);
         assert!(!again.iter().any(|e| matches!(e, Out::Event(_))), "replay delivered twice");
         // someone with another key cannot start an exchange
-        let mut eve = Chat::new("another-key-456");
+        let mut eve = Chat::new(&crate::config::new_key().unwrap());
         let mut o = Vec::new();
         eve.tick(&mut o);
         let offer = o.iter().find_map(|x| if let Out::Packet(p) = x { Some(p.clone()) } else { None }).unwrap();
@@ -703,7 +820,7 @@ mod tests {
     #[test]
     fn friend_restart_starts_a_new_epoch() {
         let (mut a, _) = connected();
-        let mut b2 = Chat::new("shared-key-123"); // archcast restarted on the other side
+        let mut b2 = Chat::new(&test_key()); // archcast restarted on the other side
         let mut o = Vec::new();
         b2.tick(&mut o);
         let (eb, ea) = pump(&mut b2, &mut a, o);
@@ -713,7 +830,7 @@ mod tests {
 
     #[test]
     fn repeated_offer_gets_the_same_answer() {
-        let (mut a, mut b) = (Chat::new("shared-key-123"), Chat::new("shared-key-123"));
+        let (mut a, mut b) = (Chat::new(&test_key()), Chat::new(&test_key()));
         let mut o = Vec::new();
         a.tick(&mut o);
         let offer = o.iter().find_map(|x| if let Out::Packet(p) = x { Some(p.clone()) } else { None }).unwrap();
@@ -726,6 +843,33 @@ mod tests {
         let mut ev = Vec::new();
         a.on_packet(&ans(&r2).unwrap(), &mut ev);
         assert!(a.ready() && b.ready());
+    }
+
+    #[test]
+    fn handshake_pieces_fit_a_packet_and_arrive_in_any_order() {
+        let (mut a, mut b) = (Chat::new(&test_key()), Chat::new(&test_key()));
+        let mut o = Vec::new();
+        a.tick(&mut o);
+        let offer = o.into_iter().find_map(|x| if let Out::Packet(p) = x { Some(p) } else { None }).unwrap();
+        assert_eq!(offer.len(), OFFER_LEN);
+        let mut parts = split(offer);
+        assert!(parts.len() >= 2 && parts.iter().all(|p| p.len() <= 7 + FRAG_MAX));
+        parts.reverse();
+        let mut ev = Vec::new();
+        b.on_packet(&parts[0], &mut ev);
+        b.on_packet(&parts[0], &mut ev); // duplicate piece
+        for p in &parts[1..] {
+            b.on_packet(p, &mut ev);
+        }
+        assert!(b.ready(), "{ev:?}");
+        let ans = ev.into_iter().find_map(|x| if let Out::Packet(p) = x { Some(p) } else { None }).unwrap();
+        let mut ev = Vec::new();
+        for p in split(ans) {
+            a.on_packet(&p, &mut ev);
+        }
+        assert!(a.ready());
+        assert_eq!(a.session.as_ref().unwrap().code, b.session.as_ref().unwrap().code);
+        assert!(a.take_link_keys().is_some() && a.take_link_keys().is_none());
     }
 
     #[test]

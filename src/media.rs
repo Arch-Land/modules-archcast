@@ -587,7 +587,9 @@ pub fn share_loop(link: &Link, m: &MediaOpts) {
             break;
         }
         let sharing = link.flags() & FLAG_SHARE != 0;
-        if !(sharing && link.peer().has(FLAG_VIEW)) {
+        // nothing is captured before the end-to-end keys exist (a key rotation while streaming
+        // only pauses the packets for a moment: the running stream is kept)
+        if !(sharing && link.peer().has(FLAG_VIEW) && link.secure()) {
             if !sharing && wl.is_some() {
                 wl = None; // sharing turned off: release the screen capture
             }
@@ -798,7 +800,7 @@ pub fn view_loop(link: &Link, m: &MediaOpts) -> bool {
             break;
         }
         let watching = link.flags() & FLAG_VIEW != 0;
-        if !(watching && link.peer().has(FLAG_STREAMING)) {
+        if !(watching && link.peer().has(FLAG_STREAMING) && link.secure()) {
             state(if watching { "waiting" } else { "off" });
             link.wait_change(Duration::from_millis(500));
             continue;

@@ -316,10 +316,9 @@ fn run(r: Run) -> Result<(), String> {
     thread::scope(|sc| {
         let sharer = (share || r.gui_child).then(|| sc.spawn(|| media::share_loop(&link, &m)));
         let viewer = (view || r.gui_child).then(|| sc.spawn(|| media::view_loop(&link, &m)));
-        if r.gui_child {
-            let (link, key) = (&link, s.key.clone());
-            sc.spawn(move || chat_loop(link, &key, chat_cmds));
-        }
+        // always: the post-quantum key exchange that also keys the video and sound
+        let (link_ref, key) = (&link, s.key.clone());
+        sc.spawn(move || session_loop(link_ref, &key, chat_cmds));
         // CLI: quit once there is nothing left to do (record finished, video window closed in
         // `view` mode). GUI child: until the GUI says stop.
         loop {
@@ -393,10 +392,11 @@ fn gui_commands(chat: mpsc::Sender<String>) -> mpsc::Receiver<(u8, bool)> {
     rx
 }
 
-/// GUI child: the end-to-end encrypted chat. Commands from the GUI (text is hex):
+/// The end-to-end session: post-quantum key exchange (keys for the video, sound and chat) and,
+/// for the GUI, the encrypted chat. Commands from the GUI (text is hex):
 /// `send <ttl> <hex>`, `secret <ttl> <hexlabel> <hexvalue>`, `rotate`, `ask-rotate`,
 /// `rotate-yes`, `rotate-no`. Reports `@chat ...` lines to the GUI only (never to a log).
-fn chat_loop(link: &Link, key: &str, cmds: mpsc::Receiver<String>) {
+fn session_loop(link: &Link, key: &str, cmds: mpsc::Receiver<String>) {
     use chat::{Out, hex, unhex};
     let rx = link.chat_rx();
     let mut c = chat::Chat::new(key);
@@ -452,9 +452,19 @@ fn chat_loop(link: &Link, key: &str, cmds: mpsc::Receiver<String>) {
         }
         for o in out {
             match o {
-                Out::Packet(p) => link.send_chat(&p),
-                Out::Event(e) => proc::event("chat", &e),
+                Out::Packet(p) => chat::split(p).iter().for_each(|f| link.send_chat(f)),
+                Out::Event(e) => {
+                    if e.starts_with("wipe ") {
+                        link.clear_keys(); // old keys destroyed; video pauses until the new ones
+                    } else if let Some(rest) = e.strip_prefix("ready ") {
+                        eprintln!("[secure] end-to-end keys ready (X25519 + ML-KEM-1024), keys #{rest}");
+                    }
+                    proc::event("chat", &e);
+                }
             }
+        }
+        if let Some(k) = c.take_link_keys() {
+            link.set_keys(k);
         }
         thread::sleep(Duration::from_millis(50));
     }

@@ -50,8 +50,11 @@ pub fn key_from_secret(secret: &[u8; 32]) -> Zeroizing<String> {
 }
 
 fn derive(ss_x: &[u8], ss_pq: &[u8], offer: &[u8], answer: &[u8]) -> Zeroizing<String> {
-    let th = config::hmac(b"archcast/v1/tailnet-key/transcript", &[offer, answer]);
-    let secret = Zeroizing::new(config::hmac(&th, &[b"archcast/v1/tailnet-key", ss_x, ss_pq]));
+    use sha2::{Digest, Sha256};
+    // transcript hash (public), then both shared secrets keyed together
+    let th = Sha256::new().chain_update(b"archcast/v1/tailnet-key/transcript").chain_update(offer).chain_update(answer).finalize();
+    let ikm = Zeroizing::new([ss_x, ss_pq].concat());
+    let secret = Zeroizing::new(config::hmac(&ikm, &[b"archcast/v1/tailnet-key", th.as_slice()]));
     key_from_secret(&secret)
 }
 

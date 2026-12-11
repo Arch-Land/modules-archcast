@@ -36,6 +36,10 @@ pub struct Settings {
     pub test_source: bool,
     /// Video buffer (SRT latency) in ms; 0 = automatic from the measured round-trip time.
     pub latency_ms: u32,
+    /// Share my computer's sound (what I hear) along with the screen.
+    pub audio: bool,
+    /// Ask the router (UPnP) to forward the link's UDP ports while connected. Opt-in.
+    pub upnp: bool,
 }
 
 impl Default for Settings {
@@ -54,6 +58,8 @@ impl Default for Settings {
             encoder: "auto".into(),
             test_source: false,
             latency_ms: 0,
+            audio: true,
+            upnp: false,
         }
     }
 }
@@ -104,6 +110,8 @@ impl Settings {
                 "test_source" => s.test_source = b,
                 "latency_ms" => s.latency_ms = v.parse().unwrap_or(s.latency_ms),
                 "settings_version" => version = v.parse().unwrap_or(1),
+                "audio" => s.audio = b,
+                "upnp" => s.upnp = b,
                 _ => {}
             }
         }
@@ -118,7 +126,7 @@ impl Settings {
         format!(
             "# archcast settings (contains your shared key: keep this file private)\n\
              settings_version=2\npeer={}\nkey={}\nport={}\nshare={}\nview={}\nfps={}\nbitrate_mbit={}\nmax_width={}\n\
-             monitor={}\nregion={}\nencoder={}\ntest_source={}\nlatency_ms={}\n",
+             monitor={}\nregion={}\nencoder={}\ntest_source={}\nlatency_ms={}\naudio={}\nupnp={}\n",
             self.peer.trim(),
             self.key.trim(),
             self.port,
@@ -131,7 +139,9 @@ impl Settings {
             self.region.trim(),
             self.encoder.trim(),
             b(self.test_source),
-            self.latency_ms
+            self.latency_ms,
+            b(self.audio),
+            b(self.upnp)
         )
     }
 
@@ -272,9 +282,12 @@ mod tests {
             key: "some-shared-key".into(),
             share: false,
             encoder: "nvenc".into(),
+            audio: false,
+            upnp: true,
             ..Settings::default()
         };
         assert_eq!(Settings::parse(&s.to_text()), s);
+        assert!(Settings::parse("fps=30\n").audio, "sound is on unless turned off");
         let old = Settings::parse("base_port=7100\noutput=DP-2\nrole=B\nlatency_ms=300\n");
         assert_eq!((old.port, old.monitor.as_str(), old.latency_ms), (7100, "DP-2", 0));
         let custom = Settings::parse("settings_version=2\nlatency_ms=300\n");

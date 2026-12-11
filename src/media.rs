@@ -12,6 +12,7 @@
 //! Capture: Windows uses Desktop Duplication (`ddagrab`, GPU) when available, else `gdigrab`;
 //! Linux (wlroots/Hyprland) uses one long-lived `wf-recorder`, so Hyprland asks only once.
 
+use crate::audio;
 use crate::link::{FLAG_SHARE, FLAG_STREAMING, FLAG_VIEW, Link};
 use crate::proc::{self, Graceful, Proc, event, hidden_cmd, nap, stopping, tool};
 use std::io::{self, Read, Write};
@@ -41,6 +42,8 @@ pub struct MediaOpts {
     pub srt_pass: String,
     /// `record`: output file instead of a video window.
     pub record_to: Option<String>,
+    /// Share: also send my computer's sound (see audio.rs).
+    pub audio: bool,
 }
 
 fn s(v: &[&str]) -> Vec<String> {
@@ -54,9 +57,11 @@ fn debug_cmd(prog: &str, args: &[String]) {
 }
 
 /// Input analysis limits: the defaults (5 MB / 5 s) hold back seconds of video at the start,
-/// which then stays as permanent delay.
+/// which then stays as permanent delay. Analysis stops as soon as every stream is known, so the
+/// time limit only matters with sound: its packets start ~0.2-0.3 s before the first picture
+/// (encoder start-up), and the video stream must still be found.
 const PROBESIZE: &str = "65536";
-const ANALYZE_US: &str = "100000";
+const ANALYZE_US: &str = "700000";
 
 /// Encoder buffer of half a second ("4M" -> "2000k"): a smaller buffer = less queueing delay.
 fn half_second(bitrate: &str) -> String {
@@ -258,11 +263,7 @@ fn lavfi_probe_input() -> Vec<String> {
 pub fn pick_encoder(m: &MediaOpts, cap: &Capture) -> Enc {
     let (input, pre) = match cap {
         Capture::Wayland => (lavfi_probe_input(), String::new()),
-        c => {
-            let (mut i, p) = c.input(m);
-            i.retain(|x| x != "-re");
-            (i, p)
-        }
+        c => c.input(m),
     };
     for enc in candidates(&m.encoder) {
         if enc == Enc::Cpu || probe(&enc, m, &input, &pre) {
@@ -316,7 +317,8 @@ impl Capture {
         match self {
             Capture::Test => {
                 // ARCHCAST_TEST_CLOCK=1: stamp the sender's wall clock (ms) on each frame, to
-                // measure the delay end to end (compare with the viewer's clock).
+                // measure the delay end to end (compare with the viewer's clock). It retimes the
+                // frames, so the test beep is not in sync with the picture in that mode.
                 let clock = if std::env::var_os("ARCHCAST_TEST_CLOCK").is_some() {
                     "settb=1/1000,setpts=RTCTIME/1000,drawtext=text='%{pts\\:flt}':fontsize=48:fontcolor=white:\
                      box=1:boxcolor=black:x=20:y=60,setpts=N/FRAME_RATE/TB,"
@@ -324,7 +326,11 @@ impl Capture {
                 } else {
                     String::new()
                 };
-                (s(&["-re", "-f", "lavfi", "-i", &format!("testsrc2=size=1280x720:rate={fps}")]), clock)
+                // White bar for the first 100 ms of every second: the test beep plays at the same
+                // moments. Paced by the `realtime` filter (`-re` doesn't pace wall-clock stamped
+                // inputs, which is how the stream is stamped when it carries sound).
+                let flash = "drawbox=x=0:y=0:w=iw:h=ih/6:color=white:t=fill:enable='lt(mod(t,1),0.1)',";
+                (s(&["-f", "lavfi", "-i", &format!("testsrc2=size=1280x720:rate={fps},realtime")]), format!("{flash}{clock}"))
             }
             Capture::Gdi(region) => {
                 let mut a = s(&["-f", "gdigrab", "-draw_mouse", "1", "-framerate", &fps]);
@@ -433,7 +439,8 @@ fn share_url(link: &Link, m: &MediaOpts) -> String {
     format!("srt://127.0.0.1:{}?mode=listener&{}", link.share_port, srt_params(m, link))
 }
 
-fn spawn_stream(link: &Link, m: &MediaOpts, cap: &Capture, enc: &Enc, wl: &mut Option<Wayland>) -> io::Result<Proc> {
+fn spawn_stream(link: &Link, m: &MediaOpts, cap: &Capture, enc: &Enc, wl: &mut Option<Wayland>,
+                av: Option<&audio::Live>) -> io::Result<Proc> {
     // no muxer delay/preload: packets go out as soon as they are encoded
     let out = s(&["-f", "mpegts", "-muxdelay", "0", "-muxpreload", "0", "-flush_packets", "1"]);
     let url = share_url(link, m);
@@ -446,8 +453,17 @@ fn spawn_stream(link: &Link, m: &MediaOpts, cap: &Capture, enc: &Enc, wl: &mut O
         }
         let w = wl.as_ref().expect("just started");
         let mut a = s(&["-hide_banner", "-loglevel", "warning", "-stats", "-stats_period", "2",
-                        "-fflags", "nobuffer", "-probesize", PROBESIZE, "-analyzeduration", ANALYZE_US,
-                        "-f", "mpegts", "-i", "-", "-c", "copy"]);
+                        "-fflags", "nobuffer", "-probesize", PROBESIZE, "-analyzeduration", ANALYZE_US]);
+        match av {
+            Some(x) => {
+                a.extend(x.video_input_opts(wayland_video_lag(m)));
+                a.extend(s(&["-f", "mpegts", "-i", "-"]));
+                a.extend(x.input_args());
+                a.extend(x.output_args());
+                a.extend(s(&["-c:v", "copy"]));
+            }
+            None => a.extend(s(&["-f", "mpegts", "-i", "-", "-c", "copy"])),
+        }
         a.extend(out);
         a.push(url);
         debug_cmd("ffmpeg", &a);
@@ -458,7 +474,14 @@ fn spawn_stream(link: &Link, m: &MediaOpts, cap: &Capture, enc: &Enc, wl: &mut O
     let (input, pre) = cap.input(m);
     let mut a = s(&["-hide_banner", "-loglevel", "warning", "-stats", "-stats_period", "2"]);
     a.extend(enc.pre_input());
+    if let Some(x) = av {
+        a.extend(x.video_input_opts(0.0));
+    }
     a.extend(input);
+    if let Some(x) = av {
+        a.extend(x.input_args());
+        a.extend(x.output_args());
+    }
     a.extend(enc.args(m, &pre));
     a.extend(out);
     a.push(url);
@@ -466,9 +489,27 @@ fn spawn_stream(link: &Link, m: &MediaOpts, cap: &Capture, enc: &Enc, wl: &mut O
     Proc::spawn(hidden_cmd(tool("ffmpeg")).args(&a), Graceful::QuitKey)
 }
 
+/// Linux: wf-recorder's frames reach our ffmpeg about one frame late (an MPEG-TS video packet is
+/// complete only when the next one starts), plus its encoding time; the sound is stamped when it
+/// was captured. Taking this off the video's wall-clock stamps lines them up again.
+fn wayland_video_lag(m: &MediaOpts) -> f64 {
+    1.0 / m.fps.max(1) as f64 + 0.010
+}
+
+/// Starts this stream's sound, if any. A failure only costs the sound.
+fn start_audio(src: Option<&audio::Source>) -> Option<audio::Live> {
+    match audio::Live::start(src?) {
+        Ok(l) => Some(l),
+        Err(e) => {
+            eprintln!("[share] sound not shared this time ({e}); sending video only");
+            None
+        }
+    }
+}
+
 /// Runs until stop: streams whenever I share and the friend watches.
 pub fn share_loop(link: &Link, m: &MediaOpts) {
-    let mut setup: Option<(Capture, Enc)> = None;
+    let mut setup: Option<(Capture, Enc, Option<audio::Source>)> = None;
     let mut wl: Option<Wayland> = None;
     let mut deadline: Option<Instant> = None;
     let mut last_state = "";
@@ -496,13 +537,14 @@ pub fn share_loop(link: &Link, m: &MediaOpts) {
             link.wait_change(Duration::from_millis(500));
             continue;
         }
-        let (cap, enc) = setup.get_or_insert_with(|| {
+        let (cap, enc, sound) = setup.get_or_insert_with(|| {
             eprintln!("[share] preparing capture and encoder...");
             let cap = pick_capture(m);
             let enc = pick_encoder(m, &cap);
             eprintln!("[share] capture: {}; encoder: {}", cap.label(), enc.label());
             event("encoder", &enc.label());
-            (cap, enc)
+            let sound = audio::pick(m.audio, m.test_source);
+            (cap, enc, sound)
         });
         if m.latency_ms == 0 {
             // automatic buffer: needs a round-trip measurement (normally there within ~1 s)
@@ -513,7 +555,8 @@ pub fn share_loop(link: &Link, m: &MediaOpts) {
                 srt_latency_ms(0, rtt)
             );
         }
-        let mut p = match spawn_stream(link, m, cap, enc, &mut wl) {
+        let av = start_audio(sound.as_ref());
+        let mut p = match spawn_stream(link, m, cap, enc, &mut wl, av.as_ref()) {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("[share] cannot start capture: {e}{}", missing_hint(&e));
@@ -556,6 +599,9 @@ pub fn share_loop(link: &Link, m: &MediaOpts) {
             eprintln!("[share] {} failed; switching to CPU encoding", enc.label());
             *enc = Enc::Cpu;
             event("encoder", &enc.label());
+        } else if failed && ran < Duration::from_secs(8) && av.is_some() {
+            eprintln!("[share] the stream with sound failed; continuing without sound");
+            *sound = None;
         }
         if let Some(st) = exit
             && !stopping() {

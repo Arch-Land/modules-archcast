@@ -9,6 +9,8 @@ other wlroots compositors). One program does both, with a small window or from t
   proves it has that key, and the video is AES-256 encrypted with a value derived from it.
   Packets from any other IP are dropped.
 - **Two-way:** both of you can share and watch at the same time over the same connection.
+- **With sound:** what you hear on your PC (all its sound output) goes along with your screen, in
+  sync. Turn it off with **Share my computer's sound** in the window or `--no-audio`.
 - **Uses the GPU when it can:** it tests the NVIDIA, Intel and AMD video encoders (NVENC, Quick
   Sync, AMF on Windows; VAAPI, NVENC on Linux) and uses the first one that works, otherwise the
   CPU (x264). On Windows it also captures through the GPU (Desktop Duplication).
@@ -101,7 +103,8 @@ archcast record FRIEND_IP --out their-screen.mkv
 ```
 
 Your screen is only captured while your friend is watching. Closing the video window stops
-watching.
+watching. Your computer's sound is sent along (unless `--no-audio`); in the video window, `m`
+mutes your friend's sound and `9`/`0` change its volume.
 
 On Hyprland the first share asks once for screen capture: choose **Allow until the app exits**.
 With several monitors, pick one with `--monitor DP-1` (names from `hyprctl monitors`). On
@@ -116,12 +119,14 @@ Windows `--monitor 1` picks the second monitor, or `--region 1920x1080+1920+0` a
 | `--monitor M` / `--region WxH+X+Y` | which screen to share (see above) |
 | `--latency auto` | video buffer for retransmissions: `auto` (default) = about 4x the measured round trip, min 80 ms; or a fixed number of ms, e.g. `400` if the video stutters |
 | `--port 7001` | base UDP port, same on both PCs (uses 7001-7008) |
-| `--test-source` | send a test pattern instead of the screen (connectivity check) |
+| `--test-source` | send a test pattern and a beep instead of the screen and sound (connectivity check; the white bar and the beep come together when in sync) |
+| `--no-audio` | don't send my computer's sound (`share`/`connect`; setting `audio=0`) |
 | `--no-share` / `--no-view` | `connect` with one direction off at the start |
+| `--upnp` | ask my router (UPnP) to forward UDP 7001-7008 to this PC while connected (opt-in; setting `upnp=1`, GUI: *Open the ports on my router automatically*) |
 
 Defaults come from the settings file, which the window also edits. `archcast --help` lists
 everything. `archcast doctor` (or **Check this PC** in the window) shows which tools and GPU
-encoders work.
+encoders work, and whether your sound can be captured.
 
 ## Updating
 
@@ -182,17 +187,35 @@ public key; copies built with the old key must then be updated by hand once.
 2. **"different key"**: the check codes differ. Agree on one key again (see above).
 3. **"older archcast"**: install the same version on both PCs.
 4. Clocks must agree within about 2 seconds (normal internet time sync is fine). Compare the
-   clocks shown by `archcast doctor` or in the window.
-5. Some routers (mobile/CGNAT, "symmetric" NAT) can't be punched through. Without any relay:
-   - forward UDP ports `7001-7008` on **one** of the two routers to that PC, or
-   - both join the same Tailscale/ZeroTier network and use those IPs.
-6. Behind two routers (ISP modem plus your own router)? Try `ARCHCAST_PUNCH_TTL=4` on that side.
-7. Same port on both sides (`--port`, default 7001)?
+   clocks shown by `archcast doctor` or in the window (shown in UTC, the same in every time
+   zone). On Windows, `tools/windows/use-arch-ntp.bat` points the clock at the same NTP servers
+   as Arch Linux (it backs up the old settings; `restore-windows-ntp.bat` puts them back).
+5. **Run `archcast nat-test`** (or **Test my connection** in the window) on both PCs. It asks two
+   public STUN servers (Google, Cloudflare; they only learn your public IP) which address and
+   port they see, and tells you whether your router keeps ports (hole punching works), changes
+   them, or changes them per destination ("symmetric" NAT); whether your router is itself behind
+   your ISP's NAT (carrier-grade NAT, common on mobile and some home connections); whether UPnP
+   is available; and whether you have IPv6.
+6. Some routers can't be punched through. Without any relay, make **one** side reachable:
+   - **UPnP** (opt-in): `--upnp`, or *Open the ports on my router automatically (UPnP)* in the
+     advanced settings. While connected, the router forwards UDP `7001-7008` to this PC; the
+     forwards have a 15-minute lease, are renewed while archcast runs and removed when you
+     disconnect (if archcast is killed they expire by themselves). Useless behind carrier-grade
+     NAT (the test tells you).
+   - or forward UDP `7001-7008` to that PC by hand in the router's settings,
+   - or use **IPv6** if both of you have it: connect with each other's IPv6 address, no NAT at
+     all (only the firewalls: allow UDP `7001-7008`),
+   - or a VPN such as WireGuard/Tailscale/ZeroTier and those IPs (Tailscale and ZeroTier may fall
+     back to their own relay servers when they can't connect directly; the stream stays
+     end-to-end encrypted either way).
+7. Behind two routers (ISP modem plus your own router)? Try `ARCHCAST_PUNCH_TTL=4` on that side.
+8. Same port on both sides (`--port`, default 7001)?
 
 `ARCHCAST_DEBUG=1` prints the ffmpeg commands archcast runs. With `--test-source`,
 `ARCHCAST_TEST_CLOCK=1` stamps the sender's clock (ms) on the test pattern, to measure the delay
 by comparing with the viewer's clock; `ARCHCAST_TEST_IMPAIR=20:1` delays outgoing packets by
-20 ms and drops 1% (simulated bad connection).
+20 ms and drops 1% (simulated bad connection). `ARCHCAST_TEST_STUN=host:port,...` and
+`ARCHCAST_TEST_SSDP=host:port` point the connection test and UPnP at fake servers.
 
 ## Signed local packages (Arch)
 
@@ -247,6 +270,13 @@ my ffplay (SRT caller)  ──┘                                          └�
   held back for stream analysis, and the player shows each frame as soon as it is decoded. Over
   loopback the whole chain (capture, encode, encrypt, send, decode, display) measures about 200 ms;
   over the internet add the one-way trip and the buffer.
+- **Sound:** Linux records the PulseAudio/PipeWire monitor of the default output (`pactl
+  get-default-sink` + `.monitor`); Windows records the default output device in WASAPI loopback
+  mode. archcast hands the sound to ffmpeg over a local socket, paced by the clock: gaps (nothing
+  playing) become silence and anything more than 30 ms behind is dropped, so the sound never
+  lags. Picture and sound are stamped with the same clock and go as Opus (low-delay mode, 10 ms
+  frames, 128 kb/s) in the same stream; the viewer plays both as soon as they arrive. If the sound
+  can't be captured, archcast says so once and sends video only.
 - **Encoding:** H.264, low-latency settings, a keyframe every 2 s so a lost packet heals quickly.
   The first working encoder is picked by encoding a few test frames; if a GPU encoder fails
   mid-session, the next stream uses the CPU.
@@ -302,7 +332,11 @@ version. Pull requests are built once, right before merging: add the `run-ci` la
 
 ## Limits
 
-- Exactly two people; video only (no audio, no remote control).
+- Exactly two people; no remote control.
+- Sound is what the whole PC plays (one app can't be picked); the default output device at the
+  time the stream starts. Changing the sound setting takes effect at the next Connect.
+- The viewer's sound output adds its own delay (typically 40-100 ms with ffplay); the sound can
+  arrive slightly after the picture.
 - Watching uses the CPU to decode (cheap for H.264). Hardware decoding is not used.
 - Linux sharing needs a wlroots compositor (Hyprland, Sway, ...); GNOME/KDE are not supported.
 - On Linux with a GPU encoder, `--max-width` is not applied (the screen is sent at full size).

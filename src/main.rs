@@ -414,7 +414,7 @@ fn run(r: Run) -> Result<(), String> {
 
 /// Compares this PC's clock with trusted HTTPS time; corrects archcast's own time if it is off.
 fn clock_check() {
-    match timesync::check_trusted() {
+    match timesync::reference_offset() {
         Ok((off, unc)) => {
             timesync::set_correction(off);
             if timesync::correction_ms() != 0 {

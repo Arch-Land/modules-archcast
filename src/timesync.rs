@@ -104,8 +104,8 @@ fn offset_from_head(head: &str, t0: i64, t1: i64) -> Result<(i64, i64), String> 
     Ok((server + 500 - mid, 500 + (t1 - t0) / 2))
 }
 
-/// Asks the trusted sources; both must agree. Returns (offset ms, uncertainty ms).
-pub fn check_trusted() -> Result<(i64, i64), String> {
+/// Asks the reference time sources (HTTPS); both must agree. Returns (offset ms, uncertainty ms).
+pub fn reference_offset() -> Result<(i64, i64), String> {
     let mut got = Vec::new();
     let mut errs = Vec::new();
     for u in SOURCES {

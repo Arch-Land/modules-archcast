@@ -2,14 +2,15 @@
 # Builds archcast from THIS git checkout (no download). From the repo root:
 #   cd packaging/arch && makepkg -si
 pkgname=archcast
-pkgver=0.3.0
+pkgver=0.4.0
 pkgrel=1
 pkgdesc="Direct, encrypted peer-to-peer screen sharing between two people"
 arch=('x86_64')
 url="https://github.com/Arch-Land/modules-archcast"
 license=('LicenseRef-UNLICENSED')
 # GUI libraries are loaded at runtime (Wayland first, X11 fallback).
-depends=('ffmpeg' 'wf-recorder' 'curl' 'gcc-libs' 'glibc' 'libglvnd' 'wayland' 'libxkbcommon' 'libxkbcommon-x11'
+# libpulse: pactl, to find the default output whose sound is shared
+depends=('ffmpeg' 'wf-recorder' 'libpulse' 'curl' 'gcc-libs' 'glibc' 'libglvnd' 'wayland' 'libxkbcommon' 'libxkbcommon-x11'
          'libx11' 'libxcursor' 'libxi' 'libxrandr')
 
 makedepends=('cargo')

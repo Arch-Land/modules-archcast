@@ -175,6 +175,7 @@ struct App {
     advanced_view: bool,
     session: Option<Session>,
     doctor: Option<Session>,
+    nat_test: Option<Session>,
     updater: Option<Session>,
     log: Arc<Mutex<VecDeque<String>>>,
     error: Option<String>,
@@ -202,6 +203,7 @@ impl App {
             advanced_view: false,
             session: None,
             doctor: None,
+            nat_test: None,
             updater: None,
             log: Arc::new(Mutex::new(VecDeque::new())),
             error: None,
@@ -280,6 +282,12 @@ impl App {
         }
         if s.test_source {
             a.push("--test-source".into());
+        }
+        if !s.audio {
+            a.push("--no-audio".into());
+        }
+        if s.upnp {
+            a.push("--upnp".into());
         }
         match Session::start(a, s.key.trim(), self.log.clone(), ctx.clone()) {
             Ok(j) => self.session = Some(j),
@@ -389,6 +397,11 @@ impl App {
                 }
             }
         });
+        // takes effect at the next Connect (the sound is part of the stream's setup)
+        let busy = self.running();
+        ui.add_enabled(!busy, egui::Checkbox::new(&mut self.s.audio, "Share my computer's sound"))
+            .on_hover_text("Send what you hear (all sound playing on this PC) with your screen")
+            .on_disabled_hover_text("Disconnect to change this");
     }
 
     fn connect_button(&mut self, ui: &mut egui::Ui) {
@@ -595,6 +608,12 @@ impl App {
                     });
                     ui.end_row();
                 });
+                ui.checkbox(&mut self.s.upnp, "Open the ports on my router automatically (UPnP)").on_hover_text(
+                    "Only if connecting fails. While connected, asks your router to forward the UDP ports \
+                     above to this PC, so your friend can reach you even when their router is strict. Removed \
+                     when you disconnect. Does not help if your internet provider puts its own NAT in front of \
+                     your router: use 'Test my connection' to find out.",
+                );
                 ui.checkbox(&mut self.s.test_source, "Send a test pattern instead of my screen");
             });
         });
@@ -677,7 +696,34 @@ impl eframe::App for App {
                 }
                 self.update_ui(ui);
                 ui.horizontal(|ui| {
-                    ui.hyperlink_to("Find my public IP address", "https://ifconfig.me");
+                    let doctor_running = self.doctor.as_mut().is_some_and(|j| j.poll().is_none());
+                    if ui.add_enabled(!doctor_running, egui::Button::new("Check this PC"))
+                        .on_hover_text("Checks ffmpeg, screen capture and which GPU encoders work")
+                        .clicked()
+                    {
+                        let ctx = ui.ctx().clone();
+                        self.doctor = Session::start(vec!["doctor".into()], "", self.log.clone(), ctx).ok();
+                    }
+                    let nat_running = self.nat_test.as_mut().is_some_and(|j| j.poll().is_none());
+                    if ui.add_enabled(!nat_running, egui::Button::new("Test my connection"))
+                        .on_hover_text(
+                            "Finds out whether your router allows a direct connection (asks public STUN \
+                             servers which address they see; they only learn your public IP)",
+                        )
+                        .clicked()
+                    {
+                        let ctx = ui.ctx().clone();
+                        let args = vec!["nat-test".into(), "--port".into(), self.s.port.to_string()];
+                        self.nat_test = Session::start(args, "", self.log.clone(), ctx).ok();
+                    }
+                    ui.weak("World clock (UTC, not your local time):");
+                    ui.monospace(clock()).on_hover_text(
+                        "The same on every PC whatever its time zone. Your friend's window must show the same \
+                         time, within about 2 seconds; if not, turn on automatic time sync.",
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.hyperlink_to("Find my public IP", "https://ifconfig.me");
                     if cfg!(windows) && !crate::ffmpeg_shipped() && ui.button("Install ffmpeg (winget)").clicked() {
                         let r = Command::new("cmd")
                             .args(["/C", "start", "winget", "install", "-e", "--id", "Gyan.FFmpeg",

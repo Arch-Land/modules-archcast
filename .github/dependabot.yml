@@ -1,6 +1,12 @@
 version: 2
 updates:
-  - package-ecosystem: ""
+  # Rust crates (Cargo.toml / Cargo.lock)
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  # GitHub Actions used by the workflows (pinned by commit SHA)
+  - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"

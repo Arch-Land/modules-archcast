@@ -43,14 +43,18 @@ pub struct MediaOpts {
     pub test_source: bool,
     /// SRT buffer in ms; 0 = automatic from the measured round-trip time.
     pub latency_ms: u32,
+    /// "gamemode" plugin: smaller buffers and the fastest encoder settings (still encrypted).
+    pub gamemode: bool,
     /// Share: stop the whole program this many seconds after the first stream started.
     pub seconds: Option<u64>,
     /// Derived SRT passphrase (never the shared key itself).
     pub srt_pass: String,
     /// `record`: output file instead of a video window.
     pub record_to: Option<String>,
-    /// Share: also send my computer's sound (see audio.rs).
+    /// Share: also send sound (see audio.rs).
     pub audio: bool,
+    /// Which sounds (sound.rs `audio_from`); empty = the computer's sound.
+    pub audio_from: String,
 }
 
 fn s(v: &[&str]) -> Vec<String> {
@@ -90,8 +94,19 @@ pub fn srt_latency_ms(fixed: u32, rtt_ms: Option<u32>) -> u32 {
     }
 }
 
+/// Game mode: about 2.5 x RTT (min 40 ms, max 1 s): less delay, less room for resends.
+pub fn game_latency_ms(fixed: u32, rtt_ms: Option<u32>) -> u32 {
+    if fixed > 0 {
+        return fixed;
+    }
+    match rtt_ms {
+        Some(r) => (r * 5 / 2 + 10).clamp(40, 1000),
+        None => 120,
+    }
+}
+
 fn srt_params(m: &MediaOpts, link: &Link) -> String {
-    let lat = srt_latency_ms(m.latency_ms, link.rtt_ms());
+    let lat = if m.gamemode { game_latency_ms(m.latency_ms, link.rtt_ms()) } else { srt_latency_ms(m.latency_ms, link.rtt_ms()) };
     format!(
         "transtype=live&latency={}&pbkeylen=32&enforced_encryption=1&passphrase={}",
         lat as u64 * 1000,
@@ -215,7 +230,7 @@ impl Enc {
                 a.push(format!("{scale},format=nv12"));
                 a.extend(["-c:v".into(), name.into()]);
                 // a faster preset at very high frame rates / 4K keeps one frame's encode well under the frame time
-                let preset = if m.fps > 120 || m.max_width > 2560 { "p2" } else { "p4" };
+                let preset = if m.gamemode { "p1" } else if m.fps > 120 || m.max_width > 2560 { "p2" } else { "p4" };
                 a.extend(s(&["-preset", preset, "-tune", "ll", "-zerolatency", "1", "-rc", "cbr"]));
                 a.extend(["-b:v".into(), b.clone(), "-maxrate".into(), b, "-bufsize".into(), buf.clone()]);
             }
@@ -369,6 +384,8 @@ pub fn encoder_report(m: &MediaOpts) -> Vec<(Enc, bool)> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Capture {
     Test,
+    /// No picture (sound only): a small black frame, a few per second.
+    Blank,
     /// Windows GDI (CPU copy), optionally a region of the virtual desktop.
     Gdi(Option<(String, String, String)>),
     /// Windows Desktop Duplication (GPU), monitor index.
@@ -383,6 +400,7 @@ impl Capture {
     pub fn label(&self) -> String {
         match self {
             Capture::Test => "test pattern".into(),
+            Capture::Blank => "no picture".into(),
             Capture::Gdi(None) => "whole desktop (GDI)".into(),
             Capture::Gdi(Some((sz, x, y))) => format!("region {sz}+{x}+{y} (GDI)"),
             Capture::Dda(i) => format!("monitor {i} (Desktop Duplication, GPU)"),
@@ -416,6 +434,7 @@ impl Capture {
                 let flash = "drawbox=x=0:y=0:w=iw:h=ih/6:color=white:t=fill:enable='lt(mod(t,1),0.1)',";
                 (s(&["-f", "lavfi", "-i", &format!("testsrc2=size=1280x720:rate={fps},realtime")]), format!("{flash}{clock}"))
             }
+            Capture::Blank => (s(&["-f", "lavfi", "-i", "color=c=black:s=640x360:r=5"]), String::new()),
             Capture::Gdi(region) => {
                 let mut a = s(&["-f", "gdigrab", "-draw_mouse", "1", "-framerate", &fps]);
                 if let Some((size, x, y)) = region {
@@ -470,6 +489,9 @@ pub fn set_consent(allow: bool) {
 pub fn pick_capture(m: &MediaOpts, target: &Target) -> Capture {
     if m.test_source {
         return Capture::Test;
+    }
+    if *target == Target::Blank {
+        return Capture::Blank;
     }
     if !cfg!(windows) {
         return match target {
@@ -715,7 +737,7 @@ pub fn share_loop(link: &Link, m: &MediaOpts) {
             eprintln!("[share] preparing the encoder...");
             let enc = pick_encoder(m, &cap);
             event("encoder", &enc.label());
-            let sound = audio::pick(m.audio, m.test_source);
+            let sound = audio::pick(m.audio, m.test_source, &m.audio_from);
             (enc, sound)
         });
         eprintln!("[share] sharing {}; capture: {}; encoder: {}", target.label(), cap.label(), enc.label());
@@ -726,8 +748,11 @@ pub fn share_loop(link: &Link, m: &MediaOpts) {
             eprintln!(
                 "[share] round trip {} -> video buffer {} ms",
                 rtt.map(|r| format!("{r} ms")).unwrap_or_else(|| "unknown".into()),
-                srt_latency_ms(0, rtt)
+                if m.gamemode { game_latency_ms(0, rtt) } else { srt_latency_ms(0, rtt) }
             );
+            if m.gamemode {
+                eprintln!("[share] game mode: lowest delay (still end-to-end encrypted)");
+            }
         }
         let av = start_audio(sound.as_ref());
         let mut p = match spawn_stream(link, m, &cap, enc, &mut wl, av.as_ref()) {
@@ -757,8 +782,15 @@ pub fn share_loop(link: &Link, m: &MediaOpts) {
             if checked.elapsed() >= Duration::from_millis(500) {
                 checked = Instant::now();
                 let now = current_source(m);
-                if !m.test_source && (now != src || now.is_dynamic())
-                    && let Ok(t) = source::resolve(&now)
+                let resolved = if !m.test_source && (now != src || now.is_dynamic()) { Some(source::resolve(&now)) } else { None };
+                if let Some(Err(e)) = &resolved {
+                    // the window/tab/app/workspace is gone or hidden: never keep sending that
+                    // area of the screen (it now shows something else). Paused until it's back.
+                    eprintln!("[share] paused: {e}");
+                    moved = true;
+                    break None;
+                }
+                if let Some(Ok(t)) = resolved
                     && t != target
                 {
                     let new_cap = pick_capture(m, &t);

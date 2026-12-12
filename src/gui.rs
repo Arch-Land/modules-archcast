@@ -69,6 +69,8 @@ struct Live {
     perf: Vec<String>,
     /// How many `perf` lines arrived in total (for the progress display).
     perf_done: usize,
+    /// Tailnet key handover: "waiting IP", "code CODE IP NAME", "saved CODE", "cancelled", "error ...".
+    tailkey: String,
     chat: ChatQueue,
 }
 
@@ -188,6 +190,7 @@ fn pump_lines(mut r: Box<dyn Read + Send>, live: Arc<Mutex<Live>>, log: Log, ctx
                     "peerclock" => l.peerclock = value.into(),
                     "peerinfo" if value.len() <= 4096 => l.peerinfo = value.into(),
                     "speed" => l.speed = value.into(),
+                    "tailkey" => l.tailkey = value.into(),
                     "perf" if l.perf.len() < 100 => {
                         l.perf.push(value.into());
                         l.perf_done += 1;
@@ -417,6 +420,7 @@ enum Tab {
     Video,
     Audio,
     Security,
+    Plugins,
     Logging,
 }
 
@@ -426,6 +430,7 @@ const TABS: &[(Tab, &str)] = &[
     (Tab::Video, "Video"),
     (Tab::Audio, "Sound"),
     (Tab::Security, "Privacy & security"),
+    (Tab::Plugins, "Plugins"),
     (Tab::Logging, "Logging"),
 ];
 
@@ -470,6 +475,11 @@ struct App {
     link_mbit: Option<f64>,
     /// My hardware summary went to the friend on this connection.
     info_sent: bool,
+    sound_choices: Vec<crate::sound::Pick>,
+    plugins: Option<Vec<Result<crate::plugin::Plugin, (String, String)>>>,
+    plugin_job: Option<(String, Session)>,
+    plugin_msg: String,
+    tailkey: Option<Session>,
 }
 
 impl App {
@@ -507,6 +517,11 @@ impl App {
             peer_caps: None,
             link_mbit: None,
             info_sent: false,
+            sound_choices: Vec::new(),
+            plugins: None,
+            plugin_job: None,
+            plugin_msg: String::new(),
+            tailkey: None,
         }
     }
 
@@ -581,6 +596,9 @@ impl App {
         }
         if !s.audio {
             a.push("--no-audio".into());
+        }
+        if !s.audio_from.is_empty() {
+            a.extend(["--audio-from".into(), s.audio_from.clone()]);
         }
         if s.upnp {
             a.push("--upnp".into());
@@ -847,10 +865,14 @@ impl App {
                     self.s.peer = p.ip.clone();
                 }
             }
-        });
+        });        if self.plugin_on("tailscale") {
+            let busy = self.running();
+            self.tailkey_ui(ui, busy, &peers);
+        }
     }
 
-    /// Picker: monitor / window / follow the mouse / follow the focus. Works while connected too.
+    /// Picker: monitor, workspace, app, browser tab, window, or follow the mouse / focus.
+    /// Works while connected too.
     fn source_ui(&mut self, ui: &mut egui::Ui) {
         if self.sources.is_empty() {
             self.sources = crate::source::list();
@@ -865,8 +887,21 @@ impl App {
         let mut picked: Option<String> = None;
         ui.horizontal(|ui| {
             ui.label("What to share:");
-            egui::ComboBox::from_id_salt("source").width(340.0).selected_text(label).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("source").width(420.0).height(460.0).selected_text(label).show_ui(ui, |ui| {
+                let mut group = "";
                 for c in &self.sources {
+                    let g = match c.spec.split(':').next().unwrap_or("") {
+                        "monitor" | "auto" | "follow-cursor" | "follow-focus" => "Screens",
+                        "workspace" => "Workspaces",
+                        "app" => "Apps",
+                        "tab" => "Browser tabs (the tab in front of each browser window)",
+                        _ => "Windows",
+                    };
+                    if g != group {
+                        group = g;
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(g).color(MUTED).size(12.0));
+                    }
                     if ui.selectable_label(c.spec == current, &c.label).clicked() {
                         picked = Some(c.spec.clone());
                     }
@@ -1054,17 +1089,209 @@ impl App {
             Tab::General => self.settings_general(ui),
             Tab::Connection => self.settings_connection(ui, busy),
             Tab::Video => self.settings_video(ui, busy),
-            Tab::Audio => {
-                card(ui, "Sound", |ui| {
-                    ui.add_enabled(!busy, egui::Checkbox::new(&mut self.s.audio, "Share my computer's sound with my screen"));
-                    hint(ui, "Sends everything playing on this PC (games, videos, calls), in sync with the picture (Opus).");
-                    if busy {
-                        hint(ui, "Disconnect to change this.");
+            Tab::Audio => self.settings_sound(ui, busy),
+            Tab::Security => self.settings_security(ui, busy),
+            Tab::Plugins => self.settings_plugins(ui, busy),
+            Tab::Logging => self.settings_logging(ui),
+        }
+    }
+
+    fn plugin_on(&mut self, feature: &str) -> bool {
+        let on: Vec<String> = self.s.plugins.split('|').map(String::from).collect();
+        self.plugins
+            .get_or_insert_with(crate::plugin::installed)
+            .iter()
+            .flatten()
+            .any(|p| on.contains(&p.name) && p.features.iter().any(|f| f == feature))
+    }
+
+    fn settings_plugins(&mut self, ui: &mut egui::Ui, busy: bool) {
+        use crate::plugin;
+        if let Some((name, job)) = self.plugin_job.as_mut()
+            && let Some(ok) = job.poll() {
+            self.plugin_msg = if ok { format!("{name}: installed and verified (off until you turn it on)") } else { format!("{name}: not installed (see Logging for why)") };
+            self.plugin_job = None;
+            self.plugins = None;
+        }
+        let list = self.plugins.get_or_insert_with(plugin::installed).clone();
+        card(ui, "Plugins (opt-in)", |ui| {
+            hint(ui, "Plugins switch on extra features that are off by default. They are small settings files signed with \
+                      the archcast release key (checked like updates, and again at every start), installed for your user \
+                      only, no admin. Installed plugins stay off until you tick them. End-to-end encryption always stays on.");
+            ui.add_space(6.0);
+            for (name, what) in [
+                ("gamemode", "Game mode: lowest delay (smaller video buffer, fastest encoder settings)"),
+                ("tailscale", "Tailscale contacts: connect to tailnet devices in one click, hand over a new shared key inside archcast"),
+            ] {
+                let inst = list.iter().find(|r| match r {
+                    Ok(p) => p.name == name,
+                    Err((n, _)) => n == name,
+                });
+                ui.horizontal(|ui| {
+                    match inst {
+                        Some(Ok(_)) => {
+                            let mut on = self.s.plugins.split('|').any(|x| x == name);
+                            if ui.add_enabled(!busy, egui::Checkbox::new(&mut on, what)).changed() {
+                                self.s.plugins = plugin::toggle(&self.s.plugins, name, on);
+                            }
+                        }
+                        Some(Err((_, e))) => {
+                            ui.label(what);
+                            ui.colored_label(AMBER, format!("not trusted: {e}"));
+                        }
+                        None => {
+                            ui.label(what);
+                        }
+                    }
+                    let label = if inst.is_some() { "Update" } else { "Install" };
+                    let running = self.plugin_job.is_some();
+                    if ui.add_enabled(!running, egui::Button::new(label)).on_hover_text("Downloads it from the latest archcast release and checks its signature").clicked() {
+                        self.plugin_msg = format!("{name}: downloading and checking the signature...");
+                        let args = vec!["plugins".into(), "install".into(), name.into()];
+                        if let Ok(j) = Session::start(args, "", self.tools_log.clone(), ui.ctx().clone()) {
+                            self.plugin_job = Some((name.to_string(), j));
+                        }
+                    }
+                    if inst.is_some() && ui.add_enabled(!busy && !running, egui::Button::new("Remove")).clicked() {
+                        let _ = plugin::remove(name);
+                        self.s.plugins = plugin::toggle(&self.s.plugins, name, false);
+                        self.plugins = None;
                     }
                 });
             }
-            Tab::Security => self.settings_security(ui, busy),
-            Tab::Logging => self.settings_logging(ui),
+            if !self.plugin_msg.is_empty() {
+                ui.add_space(4.0);
+                hint(ui, &self.plugin_msg);
+            }
+            if busy {
+                hint(ui, "Turning a plugin on or off applies to the next connection.");
+            }
+        });
+    }
+
+    /// Tailscale plugin: hand over a new shared key to a tailnet device.
+    fn tailkey_ui(&mut self, ui: &mut egui::Ui, busy: bool, peers: &[tailscale::Peer]) {
+        let state = self.tailkey.as_ref().map(|t| t.live.lock().unwrap().tailkey.clone());
+        let ended = self.tailkey.as_mut().and_then(Session::poll);
+        ui.horizontal_wrapped(|ui| match state.as_deref() {
+            None => {
+                let target = peers.iter().find(|p| p.ip == self.s.peer.trim());
+                let tip = "Creates a NEW shared key with this tailnet device (X25519 + ML-KEM-1024 inside Tailscale). \
+                           Your friend clicks \"Receive a key\" first; you both compare a check code before it is saved.";
+                if ui.add_enabled(!busy && target.is_some(), egui::Button::new("Send a new key")).on_hover_text(tip).clicked()
+                    && let Some(p) = target {
+                    self.tailkey = Session::start(vec!["tailnet-key".into(), "send".into(), p.ip.clone(), "--gui-child".into()], "", self.tools_log.clone(), ui.ctx().clone()).ok();
+                }
+                if ui.add_enabled(!busy, egui::Button::new("Receive a key")).on_hover_text("Waits up to 2 minutes for a device of your tailnet to send a new key").clicked() {
+                    self.tailkey = Session::start(vec!["tailnet-key".into(), "receive".into(), "--gui-child".into()], "", self.tools_log.clone(), ui.ctx().clone()).ok();
+                }
+            }
+            Some(st) => {
+                let mut close = false;
+                if let Some(rest) = st.strip_prefix("code ") {
+                    let mut it = rest.splitn(3, ' ');
+                    let (code, _ip, name) = (it.next().unwrap_or(""), it.next().unwrap_or(""), it.next().unwrap_or(""));
+                    ui.label(format!("New key with {name}. Check code:"));
+                    ui.monospace(egui::RichText::new(code).strong());
+                    ui.label("Does your friend see the same?");
+                    if ui.button("Yes, save it").clicked()
+                        && let Some(t) = self.tailkey.as_mut() {
+                            t.send("yes");
+                        }
+                    if ui.button("No").clicked()
+                        && let Some(t) = self.tailkey.as_mut() {
+                            t.send("no");
+                        }
+                } else if let Some(code) = st.strip_prefix("saved ") {
+                    let saved = config::Settings::load();
+                    self.s.key = saved.key;
+                    self.s.peer = saved.peer;
+                    ui.colored_label(GREEN, format!("New shared key saved (check code {code})."));
+                    close = ui.button("OK").clicked();
+                } else if let Some(e) = st.strip_prefix("error ") {
+                    ui.colored_label(AMBER, e);
+                    close = ui.button("OK").clicked();
+                } else if st == "cancelled" {
+                    ui.label("Not saved.");
+                    close = ui.button("OK").clicked();
+                } else if ended.is_some() {
+                    ui.label("Stopped.");
+                    close = ui.button("OK").clicked();
+                } else {
+                    ui.spinner();
+                    ui.label(if st.starts_with("waiting") { "Waiting for your friend to send the key…" } else { "Exchanging keys…" });
+                    if ui.button("Cancel").clicked() {
+                        if let Some(t) = self.tailkey.as_mut() {
+                            let _ = t.child.kill();
+                        }
+                        close = true;
+                    }
+                }
+                if close
+                    && let Some(mut t) = self.tailkey.take() {
+                        let _ = t.child.kill();
+                    }
+            }
+        });
+    }
+
+    fn settings_sound(&mut self, ui: &mut egui::Ui, busy: bool) {
+        use crate::sound::{self, Pick};
+        let mut picked = if self.s.audio { sound::parse_list(&self.s.audio_from) } else { Vec::new() };
+        if self.sound_choices.is_empty() {
+            self.sound_choices = sound::choices();
+        }
+        let mut all = self.sound_choices.clone();
+        for p in &picked {
+            if !all.contains(p) {
+                all.push(p.clone());
+            }
+        }
+        let before = picked.clone();
+        card(ui, "Sounds to share", |ui| {
+            hint(ui, "Tick none, one or several. Each one is mixed into what your friend hears, in sync with the picture.");
+            ui.add_enabled_ui(!busy, |ui| {
+                let mut head = "";
+                for p in &all {
+                    let h = match p {
+                        Pick::System | Pick::Mic => "This PC",
+                        Pick::App(_) => "Apps",
+                        Pick::Stream { .. } => "Single streams (e.g. one browser tab)",
+                    };
+                    if h != head {
+                        ui.add_space(4.0);
+                        ui.strong(h);
+                        head = h;
+                    }
+                    let mut on = picked.contains(p);
+                    if ui.checkbox(&mut on, p.label()).changed() {
+                        if on {
+                            picked.push(p.clone());
+                        } else {
+                            picked.retain(|x| x != p);
+                        }
+                    }
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Refresh list").clicked() {
+                        self.sound_choices = sound::choices();
+                    }
+                    if ui.button("None").clicked() {
+                        picked.clear();
+                    }
+                });
+            });
+            hint(ui, "A tab's sound can be shared without its picture: pick another video source, or \"No picture\".");
+            if busy {
+                hint(ui, "Disconnect to change this.");
+            }
+        });
+        if picked != before {
+            self.s.audio = !picked.is_empty();
+            if self.s.audio {
+                self.s.audio_from = sound::to_text(&picked);
+            }
         }
     }
 

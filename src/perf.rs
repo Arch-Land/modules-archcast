@@ -67,10 +67,12 @@ fn opts(p: &Profile, encoder: &str) -> MediaOpts {
         codec: p.codec,
         test_source: true,
         latency_ms: 0,
+        gamemode: false,
         seconds: None,
         srt_pass: String::new(),
         record_to: None,
         audio: false,
+        audio_from: String::new(),
     }
 }
 

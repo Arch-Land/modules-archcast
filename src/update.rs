@@ -24,7 +24,7 @@ use std::process::{Command, Stdio};
 
 pub const RELEASES: &str = "https://github.com/Arch-Land/modules-archcast/releases";
 /// Base64 of the raw 32-byte Ed25519 public key; empty = updates disabled in this build.
-const PUBKEY_B64: &str = include_str!("../packaging/release-signing.pub");
+pub(crate) const PUBKEY_B64: &str = include_str!("../packaging/release-signing.pub");
 const MAX_SUMS: u64 = 64 * 1024;
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -94,7 +94,7 @@ fn b64decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn pubkey(b64: &str) -> Result<VerifyingKey, String> {
+pub(crate) fn pubkey(b64: &str) -> Result<VerifyingKey, String> {
     if b64.trim().is_empty() {
         return Err("this build has no release signing key, so it cannot update itself safely; \
                     install the new version from the Releases page"
@@ -106,7 +106,7 @@ fn pubkey(b64: &str) -> Result<VerifyingKey, String> {
     VerifyingKey::from_bytes(&raw).map_err(|_| "invalid built-in release key".into())
 }
 
-fn verify(key: &VerifyingKey, msg: &[u8], sig: &[u8]) -> Result<(), String> {
+pub(crate) fn verify(key: &VerifyingKey, msg: &[u8], sig: &[u8]) -> Result<(), String> {
     let sig: [u8; 64] = sig.try_into().map_err(|_| "release signature has the wrong size")?;
     key.verify_strict(msg, &Signature::from_bytes(&sig))
         .map_err(|_| "release signature is NOT valid: refusing to update".to_string())
@@ -172,13 +172,13 @@ pub(crate) fn curl() -> PathBuf {
 }
 
 /// Where release files come from: GitHub, or a local folder (`--from DIR`, same checks).
-enum Source {
+pub(crate) enum Source {
     Web,
     Dir(PathBuf),
 }
 
 impl Source {
-    fn fetch(&self, path: &str, to: &Path, max_bytes: u64) -> Result<(), String> {
+    pub(crate) fn fetch(&self, path: &str, to: &Path, max_bytes: u64) -> Result<(), String> {
         match self {
             Source::Dir(d) => {
                 let name = path.rsplit('/').next().unwrap_or(path);
@@ -232,7 +232,7 @@ fn work_dir() -> Result<PathBuf, String> {
     Ok(base)
 }
 
-fn sha256_file(p: &Path) -> io::Result<[u8; 32]> {
+pub(crate) fn sha256_file(p: &Path) -> io::Result<[u8; 32]> {
     let mut f = fs::File::open(p)?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 16];

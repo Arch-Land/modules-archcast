@@ -45,7 +45,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: RustSec audit (known vulnerabilities, unmaintained or yanked crates)
         run: |
-          cargo install cargo-audit --locked
+          # cargo-audit 0.23.0 from crates.io (checksum pinned), built with OUR lock file
+          # (ci/cargo-audit-0.23.0.lock): its own lock pins yanked and vulnerable crates.
+          set -euo pipefail
+          d=$(mktemp -d)
+          curl -fsSL --proto =https -o "$d/ca.crate" https://crates.io/api/v1/crates/cargo-audit/0.23.0/download
+          echo "956f85aedfb64db887ec38466f982fc2b1ae55de726d4a12f2fddd5b812c6446  $d/ca.crate" | sha256sum -c -
+          tar xzf "$d/ca.crate" -C "$d"
+          cp ci/cargo-audit-0.23.0.lock "$d/cargo-audit-0.23.0/Cargo.lock"
+          cargo install --path "$d/cargo-audit-0.23.0" --locked
           cargo audit --deny warnings
 
   version:

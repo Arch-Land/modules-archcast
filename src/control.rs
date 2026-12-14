@@ -4,6 +4,7 @@
 //! Formats (text; the probe adds padding):
 //! * `t1 <ms>` -> `t2 <t1> <t2> <t3>`: NTP-style clock comparison (see timesync).
 //! * `info <hex>`: the sender's hardware/display summary (see perf), shown to the friend.
+//! * `stream <width> <fps> <kbit> <codec>`: the stream the sharer is about to send (see media).
 //! * `probe <id> <seq> <pad...>`, `probe-end <id> <sent>` -> `probe-report <id> <got> <bytes> <ms>`.
 
 use crate::link::Link;
@@ -94,6 +95,11 @@ fn handle(link: &Link, p: &[u8], incoming: &mut HashMap<u32, Incoming>) {
                     }
                     event("peerclock", &format!("{off} {rtt}"));
                 }
+            }
+        }
+        Some("stream") => {
+            if let Some(i) = crate::media::StreamInfo::parse(&w) {
+                crate::media::set_peer_stream(i);
             }
         }
         Some("info") => {

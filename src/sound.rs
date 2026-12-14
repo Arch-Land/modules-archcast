@@ -16,11 +16,6 @@
 //! sound with loopback, the microphone as an input; archcast mixes them ([`Mixer`]).
 //! No admin rights either way.
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pick {
@@ -93,108 +88,50 @@ pub fn choices() -> Vec<Pick> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Mixer (Windows; tested everywhere)
+// Keeping voice chat apps and archcast's own players out (Windows; tested everywhere)
 // ---------------------------------------------------------------------------------------------
 
-/// One input of the mixer: interleaved f32 at its own rate / channel count.
+/// Which processes to record for "Everything I hear" with isolation: the processes playing
+/// sound (`playing`), without archcast itself and its players (descendants of `me`) and without
+/// the apps to keep out (a process, or one of its parents, matching `exclude`: Teams plays
+/// through msedgewebview2.exe). A process tree is recorded as a whole, so a player whose parent
+/// is recorded already is not recorded again (it would be heard twice).
+/// `procs`: (pid, parent pid, program name).
 #[cfg_attr(not(windows), allow(dead_code))]
-pub struct Input {
-    pub rate: u32,
-    pub channels: u16,
-    pub queue: Arc<Mutex<VecDeque<f32>>>,
-    /// Fractional read position for rate conversion.
-    pos: f64,
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-impl Input {
-    pub fn new(rate: u32, channels: u16, queue: Arc<Mutex<VecDeque<f32>>>) -> Input {
-        Input { rate: rate.max(1), channels: channels.max(1), queue, pos: 0.0 }
-    }
-
-    /// Adds `frames` output frames (stereo, `out_rate`) of this input into `mix`. Missing
-    /// input is silence; more than 100 ms waiting is trimmed (it would only add delay).
-    fn add_to(&mut self, mix: &mut [f32], frames: usize, out_rate: u32) {
-        let ch = self.channels as usize;
-        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        let max = (self.rate as usize / 10) * ch;
-        if q.len() > max {
-            let extra = (q.len() - max) / ch * ch;
-            q.drain(..extra);
-        }
-        let step = self.rate as f64 / out_rate as f64;
-        let avail = q.len() / ch;
-        for f in 0..frames {
-            let i = self.pos as usize;
-            if i + 1 >= avail.max(1) && i >= avail {
+pub fn wanted_roots(playing: &[u32], procs: &[(u32, u32, String)], me: u32, exclude: &[String]) -> Vec<u32> {
+    use std::collections::{HashMap, HashSet};
+    let parent: HashMap<u32, u32> = procs.iter().map(|(p, pp, _)| (*p, *pp)).collect();
+    let name: HashMap<u32, &str> = procs.iter().map(|(p, _, n)| (*p, n.as_str())).collect();
+    // the process and its parents, nearest first (bounded: pids get reused, loops are possible)
+    let lineage = |pid: u32| {
+        let mut v = vec![pid];
+        let mut p = pid;
+        while let Some(&pp) = parent.get(&p) {
+            if pp == 0 || pp == p || v.contains(&pp) || v.len() > 64 {
                 break;
             }
-            let frac = (self.pos - i as f64) as f32;
-            let at = |fr: usize, c: usize| q.get(fr.min(avail.saturating_sub(1)) * ch + c.min(ch - 1)).copied().unwrap_or(0.0);
-            for c in 0..2 {
-                let a = at(i, c);
-                let b = at(i + 1, c);
-                mix[f * 2 + c] += a + (b - a) * frac;
-            }
-            self.pos += step;
+            v.push(pp);
+            p = pp;
         }
-        let used = (self.pos as usize).min(avail);
-        q.drain(..used * ch);
-        self.pos -= used as f64;
+        v
+    };
+    let mut keep: Vec<u32> = Vec::new();
+    for &pid in playing {
+        if pid == 0 || keep.contains(&pid) {
+            continue; // 0: Windows' own system sounds session
+        }
+        let line = lineage(pid);
+        if line.contains(&me) {
+            continue; // archcast and its players
+        }
+        let names: Vec<&str> = line.iter().filter_map(|p| name.get(p).copied()).collect();
+        if crate::audio::is_excluded(&names, exclude) {
+            continue;
+        }
+        keep.push(pid);
     }
-}
-
-/// Mixes inputs into one 48 kHz stereo queue, paced by the clock.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub struct Mixer {
-    stop: Arc<AtomicBool>,
-    pub queue: Arc<Mutex<VecDeque<f32>>>,
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-pub const MIX_RATE: u32 = 48_000;
-
-#[cfg_attr(not(windows), allow(dead_code))]
-impl Mixer {
-    pub fn start(mut inputs: Vec<Input>, guards: Vec<Box<dyn Send>>) -> Mixer {
-        let stop = Arc::new(AtomicBool::new(false));
-        let queue = Arc::new(Mutex::new(VecDeque::new()));
-        let (s, q) = (stop.clone(), queue.clone());
-        thread::spawn(move || {
-            let _guards = guards; // the captures live as long as the mixer
-            let start = Instant::now();
-            let mut done: u64 = 0;
-            let mut mix = Vec::new();
-            while !s.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_millis(10));
-                let due = (start.elapsed().as_secs_f64() * MIX_RATE as f64) as u64;
-                let frames = (due - done) as usize;
-                done = due;
-                mix.clear();
-                mix.resize(frames * 2, 0.0f32);
-                for i in inputs.iter_mut() {
-                    i.add_to(&mut mix, frames, MIX_RATE);
-                }
-                for v in mix.iter_mut() {
-                    *v = v.clamp(-1.0, 1.0);
-                }
-                let mut out = q.lock().unwrap_or_else(|e| e.into_inner());
-                out.extend(mix.iter().copied());
-                let max = MIX_RATE as usize * 2;
-                if out.len() > max {
-                    let n = out.len() - max;
-                    out.drain(..n);
-                }
-            }
-        });
-        Mixer { stop, queue }
-    }
-}
-
-impl Drop for Mixer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-    }
+    let set: HashSet<u32> = keep.iter().copied().collect();
+    keep.into_iter().filter(|&pid| !lineage(pid)[1..].iter().any(|a| set.contains(a))).collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -220,6 +157,8 @@ pub mod sys {
         pub app: String,
         pub binary: String,
         pub media: String,
+        /// The process that plays it (application.process.id).
+        pub pid: Option<u32>,
     }
 
     #[derive(Debug, Clone)]
@@ -251,6 +190,9 @@ pub mod sys {
                     app: s(&props, "application.name"),
                     binary: s(&props, "application.process.binary"),
                     media: s(&props, "media.name"),
+                    pid: props.get("application.process.id").and_then(|v| {
+                        v.as_u64().or_else(|| v.as_str().and_then(|t| t.trim().parse().ok())).map(|p| p as u32)
+                    }),
                 }),
                 "PipeWire:Interface:Port" => {
                     let Some(node) = props.get("node.id").and_then(|n| n.as_u64()) else { continue };
@@ -278,6 +220,34 @@ pub mod sys {
     /// Our own recordings (ffmpeg) are not offered.
     fn is_ours(n: &Node) -> bool {
         n.app.starts_with("Lavf") || n.app == "ffmpeg" || n.binary == "ffmpeg" || n.name.starts_with("archcast")
+    }
+
+    /// Parent process id, from /proc.
+    fn ppid(pid: u32) -> Option<u32> {
+        let t = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // "pid (comm) state ppid ...": comm may contain spaces and parentheses
+        t.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+    }
+
+    /// What "Everything I hear" leaves out with isolation: archcast's own players (the
+    /// friend's video and voice, played by our ffplay children) and the voice chat apps.
+    #[derive(Debug, Clone, Default)]
+    pub struct Isolation {
+        pub own: HashSet<u32>,
+        pub exclude: Vec<String>,
+    }
+
+    impl Isolation {
+        /// Our process and its children among the nodes' processes.
+        pub fn now(nodes: &[Node], exclude: &[String]) -> Isolation {
+            let me = std::process::id();
+            let own = nodes.iter().filter_map(|n| n.pid).filter(|p| *p == me || ppid(*p) == Some(me)).collect();
+            Isolation { own, exclude: exclude.to_vec() }
+        }
+
+        fn keeps_out(&self, n: &Node) -> bool {
+            n.pid.is_some_and(|p| self.own.contains(&p)) || crate::audio::is_excluded(&[&n.app, &n.binary, &n.name], &self.exclude)
+        }
     }
 
     fn app_name(n: &Node) -> String {
@@ -308,13 +278,19 @@ pub mod sys {
         proc::run_capture("pactl", &a, Duration::from_secs(5)).filter(|(ok, _)| *ok).map(|(_, t)| t.trim().to_string())
     }
 
-    /// Output ports to link for one pick (stream outputs, sink monitors, mic captures).
-    pub fn sources_for<'a>(p: &Pick, nodes: &'a [Node], default_sink: &str, default_source: &str) -> Vec<&'a Node> {
+    /// Output ports to link for one pick (stream outputs, sink monitors, mic captures). With
+    /// isolation, "Everything I hear" is every app's sound except those kept out, instead of the
+    /// output device's monitor (which has everything mixed in already).
+    pub fn sources_for<'a>(p: &Pick, nodes: &'a [Node], default_sink: &str, default_source: &str,
+                           iso: Option<&Isolation>) -> Vec<&'a Node> {
         nodes
             .iter()
             .filter(|n| !is_ours(n))
             .filter(|n| match p {
-                Pick::System => n.class == "Audio/Sink" && n.name == default_sink,
+                Pick::System => match iso {
+                    Some(iso) => n.class == "Stream/Output/Audio" && !iso.keeps_out(n),
+                    None => n.class == "Audio/Sink" && n.name == default_sink,
+                },
                 Pick::Mic => n.class == "Audio/Source" && n.name == default_source,
                 Pick::App(a) => n.class == "Stream/Output/Audio" && (app_name(n).eq_ignore_ascii_case(a) || n.binary.eq_ignore_ascii_case(a)),
                 Pick::Stream { app, media } => {
@@ -348,7 +324,7 @@ pub mod sys {
     }
 
     impl Mix {
-        pub fn start(picks: Vec<Pick>) -> Result<Mix, String> {
+        pub fn start(picks: Vec<Pick>, o: &crate::audio::Opts) -> Result<Mix, String> {
             if proc::which("pw-link").is_none() || proc::which("pw-dump").is_none() {
                 return Err("choosing single apps needs PipeWire's tools (pw-link, pw-dump): sudo pacman -S pipewire".into());
             }
@@ -369,6 +345,7 @@ pub mod sys {
             let stop = Arc::new(AtomicBool::new(false));
             let s2 = stop.clone();
             let sink2 = sink.clone();
+            let (isolate, exclude) = (o.isolate, o.exclude.clone());
             thread::spawn(move || {
                 let mut linked: HashSet<(u64, u64)> = HashSet::new();
                 let mut first = true;
@@ -376,9 +353,10 @@ pub mod sys {
                     let (nodes, ports) = dump();
                     if let Some(target) = nodes.iter().find(|n| n.name == sink2) {
                         let ins: Vec<&Port> = ports.iter().filter(|p| p.node == target.id && !p.output).collect();
+                        let iso = isolate.then(|| Isolation::now(&nodes, &exclude));
                         let mut found = 0;
                         for pick in &picks {
-                            for n in sources_for(pick, &nodes, &before, &source) {
+                            for n in sources_for(pick, &nodes, &before, &source, iso.as_ref()) {
                                 found += 1;
                                 let monitor_wanted = n.class == "Audio/Sink";
                                 let outs: Vec<&Port> =
@@ -498,9 +476,10 @@ pub mod sys {
         }
     }
 
-    /// Records one process tree (48 kHz stereo float) into a queue.
+    /// Records one process tree (48 kHz stereo float) into a queue; with `include` false,
+    /// everything except that process tree.
     #[allow(clippy::type_complexity)]
-    pub fn app_capture(pid: u32) -> Result<(Arc<Mutex<VecDeque<f32>>>, Box<dyn Send>), String> {
+    pub fn app_capture(pid: u32, include: bool) -> Result<(Arc<Mutex<VecDeque<f32>>>, Box<dyn Send>), String> {
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let (q, s2) = (queue.clone(), stop.clone());
@@ -509,7 +488,7 @@ pub mod sys {
             let run = || -> Result<(wasapi::AudioClient, wasapi::AudioCaptureClient, wasapi::Handle), String> {
                 let _ = wasapi::initialize_mta();
                 let fmt = wasapi::WaveFormat::new(32, 32, wasapi::SampleType::Float, 48000, 2, None);
-                let mut c = wasapi::AudioClient::new_application_loopback_client(pid, true).map_err(|e| format!("{e}"))?;
+                let mut c = wasapi::AudioClient::new_application_loopback_client(pid, include).map_err(|e| format!("{e}"))?;
                 let mode = wasapi::StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 0 };
                 c.initialize_client(&fmt, wasapi::Direction::Capture, mode, None).map_err(|e| format!("{e}"))?;
                 let h = c.set_get_eventhandle().map_err(|e| format!("{e}"))?;
@@ -532,7 +511,14 @@ pub mod sys {
                             .chunks_exact(4)
                             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                             .collect();
-                        q.lock().unwrap_or_else(|e| e.into_inner()).extend(samples);
+                        {
+                            let mut q = q.lock().unwrap_or_else(|e| e.into_inner());
+                            q.extend(samples);
+                            if q.len() > 48_000 * 2 {
+                                let n = (q.len() - 48_000 * 2) / 2 * 2;
+                                q.drain(..n); // nobody reads: keep one second at most
+                            }
+                        }
                         let _ = h.wait_for_event(200);
                     }
                     let _ = client.stop_stream();
@@ -548,6 +534,123 @@ pub mod sys {
             Err(_) => {
                 stop.store(true, Ordering::SeqCst);
                 Err("the app's sound capture did not start".into())
+            }
+        }
+    }
+
+    /// Process ids with a sound session on any output device (playing now or earlier).
+    fn session_pids() -> Result<Vec<u32>, String> {
+        let e = |x: wasapi::WasapiError| x.to_string();
+        let devices = wasapi::DeviceEnumerator::new().map_err(e)?.get_device_collection(wasapi::Direction::Render).map_err(e)?;
+        let mut v = Vec::new();
+        for d in 0..devices.get_nbr_devices().map_err(e)? {
+            let Ok(dev) = devices.get_device_at_index(d) else { continue };
+            let Ok(sessions) = dev.get_iaudiosessionmanager().and_then(|m| m.get_audiosessionenumerator()) else { continue };
+            for s in (&sessions).into_iter().flatten() {
+                if matches!(s.get_state(), Ok(wasapi::SessionState::Expired)) {
+                    continue;
+                }
+                if let Ok(pid) = s.get_process_id()
+                    && !v.contains(&pid)
+                {
+                    v.push(pid);
+                }
+            }
+        }
+        Ok(v)
+    }
+
+    /// "Everything I hear" without the voice chat apps and archcast's own players: every app
+    /// that plays sound is recorded on its own (process loopback) into `bus`; apps that start
+    /// later are added within a second or two, apps that end are removed.
+    pub fn system_capture(exclude: Vec<String>, bus: crate::audio::Bus) -> Result<Box<dyn Send>, String> {
+        use crate::audio::Input;
+        let stop = Arc::new(AtomicBool::new(false));
+        let s2 = stop.clone();
+        let (tx, rx) = mpsc::channel::<Result<(), String>>();
+        let thread = thread::spawn(move || {
+            let _ = wasapi::initialize_mta();
+            let me = std::process::id();
+            let mut live: HashMap<u32, (u64, Box<dyn Send>)> = HashMap::new();
+            let mut next_id: u64 = 1;
+            let mut first = true;
+            let mut said: Vec<String> = Vec::new();
+            while !s2.load(Ordering::SeqCst) {
+                let playing = match session_pids() {
+                    Ok(v) => v,
+                    Err(e) if first => {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                    Err(_) => Vec::new(),
+                };
+                let procs = processes();
+                let want = super::wanted_roots(&playing, &procs, me, &exclude);
+                if first && want.is_empty() {
+                    // nothing plays yet: check now that single apps can be recorded at all
+                    if let Err(e) = app_capture(me, true) {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                }
+                live.retain(|pid, (id, _)| {
+                    let keep = want.contains(pid);
+                    if !keep {
+                        bus.lock().unwrap_or_else(|e| e.into_inner()).retain(|i| i.id != *id);
+                    }
+                    keep
+                });
+                for pid in want {
+                    if live.contains_key(&pid) {
+                        continue;
+                    }
+                    match app_capture(pid, true) {
+                        Ok((queue, guard)) => {
+                            let id = next_id;
+                            next_id += 1;
+                            bus.lock().unwrap_or_else(|e| e.into_inner()).push(Input::new(48_000, 2, queue).with_id(id));
+                            live.insert(pid, (id, guard));
+                        }
+                        Err(e) if first => {
+                            // process loopback needs Windows 10 2004 or newer
+                            let _ = tx.send(Err(e));
+                            return;
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if first {
+                    let _ = tx.send(Ok(()));
+                    first = false;
+                }
+                let names: Vec<String> = {
+                    let mut v: Vec<String> = live.keys().filter_map(|p| procs.iter().find(|x| x.0 == *p).map(|x| x.2.clone())).collect();
+                    v.sort();
+                    v.dedup();
+                    v
+                };
+                if names != said {
+                    eprintln!("[share] sound: sharing {}", if names.is_empty() { "nothing yet (no app is playing)".into() } else { names.join(", ") });
+                    said = names;
+                }
+                for _ in 0..15 {
+                    if s2.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+            bus.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        });
+        match rx.recv_timeout(Duration::from_secs(15)) {
+            Ok(Ok(())) => Ok(Box::new(Stopper { stop, thread: Some(thread) })),
+            Ok(Err(e)) => {
+                let _ = thread.join();
+                Err(format!("recording single apps is not possible here: {e}"))
+            }
+            Err(_) => {
+                stop.store(true, Ordering::SeqCst);
+                Err("recording single apps did not start".into())
             }
         }
     }
@@ -573,34 +676,33 @@ mod tests {
         assert_eq!(parse_list(""), vec![Pick::System]);
     }
 
-    fn q(v: Vec<f32>) -> Arc<Mutex<VecDeque<f32>>> {
-        Arc::new(Mutex::new(v.into()))
-    }
-
     #[test]
-    fn mixer_sums_converts_and_clamps() {
-        // stereo 48k: 0.5 everywhere; mono 24k: 0.25 -> both channels, half the input frames
-        let mut a = Input::new(48_000, 2, q(vec![0.5; 200]));
-        let mut b = Input::new(24_000, 1, q(vec![0.25; 50]));
-        let mut mix = vec![0.0f32; 200];
-        a.add_to(&mut mix, 100, 48_000);
-        b.add_to(&mut mix, 100, 48_000);
-        assert!((mix[0] - 0.75).abs() < 1e-6 && (mix[1] - 0.75).abs() < 1e-6, "{:?}", &mix[..4]);
-        assert!((mix[180] - 0.75).abs() < 1e-6, "{}", mix[180]);
-        assert!(a.queue.lock().unwrap().is_empty());
-        // missing input = silence, not a stall
-        let mut c = Input::new(48_000, 2, q(vec![]));
-        let mut m2 = vec![0.0f32; 20];
-        c.add_to(&mut m2, 10, 48_000);
-        assert!(m2.iter().all(|x| *x == 0.0));
-    }
-
-    #[test]
-    fn backlog_is_trimmed() {
-        let mut a = Input::new(48_000, 2, q(vec![0.1; 48_000 * 2]));
-        let mut mix = vec![0.0f32; 2];
-        a.add_to(&mut mix, 1, 48_000);
-        assert!(a.queue.lock().unwrap().len() <= 4800 * 2);
+    fn isolation_keeps_voice_apps_and_our_players_out() {
+        let p = |pid: u32, parent: u32, name: &str| (pid, parent, name.to_string());
+        let procs = vec![
+            p(4, 0, "system"),
+            p(100, 4, "explorer.exe"),
+            p(200, 100, "firefox.exe"),
+            p(210, 200, "firefox.exe"), // firefox's sound process
+            p(300, 100, "discord.exe"),
+            p(310, 300, "discord.exe"), // discord's voice
+            p(400, 100, "archcast.exe"),
+            p(410, 400, "archcast.exe"), // connect
+            p(420, 410, "ffplay.exe"),   // the friend's video and voice
+            p(500, 100, "ms-teams.exe"),
+            p(510, 500, "msedgewebview2.exe"),
+            p(600, 100, "robloxplayerbeta.exe"),
+        ];
+        let ex = crate::audio::exclude_list(crate::audio::DEFAULT_EXCLUDE);
+        let playing = [0, 210, 310, 420, 510, 600, 200, 600];
+        let mut got = wanted_roots(&playing, &procs, 410, &ex);
+        got.sort();
+        // firefox once (210 is inside 200's tree), roblox; not discord, teams, our ffplay, system sounds
+        assert_eq!(got, vec![200, 600]);
+        // isolation without a list still keeps our own players out
+        let mut got = wanted_roots(&playing, &procs, 410, &[]);
+        got.sort();
+        assert_eq!(got, vec![200, 310, 510, 600]);
     }
 
     #[cfg(not(windows))]
@@ -617,17 +719,24 @@ mod tests {
           {"id":70,"type":"PipeWire:Interface:Node","info":{"props":{"media.class":"Audio/Source","node.name":"mic"}}},
           {"id":71,"type":"PipeWire:Interface:Port","info":{"direction":"output","props":{"node.id":70,"audio.channel":"MONO"}}},
           {"id":80,"type":"PipeWire:Interface:Node","info":{"props":{"media.class":"Audio/Sink","node.name":"archcast_share_1"}}},
+          {"id":90,"type":"PipeWire:Interface:Node","info":{"props":{"media.class":"Stream/Output/Audio","application.name":"WEBRTC VoiceEngine","application.process.binary":"Discord","application.process.id":"4242"}}},
+          {"id":91,"type":"PipeWire:Interface:Node","info":{"props":{"media.class":"Stream/Output/Audio","application.name":"ffplay","application.process.binary":"ffplay","application.process.id":777}}},
           {"id":81,"type":"PipeWire:Interface:Port","info":{"direction":"input","props":{"node.id":80,"audio.channel":"FL"}}},
           {"id":82,"type":"PipeWire:Interface:Port","info":{"direction":"input","props":{"node.id":80,"audio.channel":"FR"}}}
         ]"#;
         let (nodes, ports) = sys::parse_dump(dump);
-        assert_eq!(nodes.len(), 5);
-        let app = sys::sources_for(&Pick::App("firefox".into()), &nodes, "alsa_output.hdmi", "mic");
+        assert_eq!(nodes.len(), 7);
+        assert_eq!(nodes.iter().find(|n| n.id == 90).and_then(|n| n.pid), Some(4242));
+        // isolation: every app except voice chat and our own players, instead of the monitor
+        let iso = sys::Isolation { own: [777].into(), exclude: crate::audio::exclude_list(crate::audio::DEFAULT_EXCLUDE) };
+        let all = sys::sources_for(&Pick::System, &nodes, "alsa_output.hdmi", "mic", Some(&iso));
+        assert_eq!(all.iter().map(|n| n.id).collect::<Vec<_>>(), vec![50]);
+        let app = sys::sources_for(&Pick::App("firefox".into()), &nodes, "alsa_output.hdmi", "mic", None);
         assert_eq!(app.iter().map(|n| n.id).collect::<Vec<_>>(), vec![50]);
-        let st = sys::sources_for(&Pick::Stream { app: "Firefox".into(), media: "Lo-fi radio".into() }, &nodes, "", "");
+        let st = sys::sources_for(&Pick::Stream { app: "Firefox".into(), media: "Lo-fi radio".into() }, &nodes, "", "", None);
         assert_eq!(st.len(), 1);
-        assert_eq!(sys::sources_for(&Pick::System, &nodes, "alsa_output.hdmi", "mic")[0].id, 40);
-        assert!(sys::sources_for(&Pick::App("Lavf61.7.100".into()), &nodes, "", "").is_empty(), "never our own recording");
+        assert_eq!(sys::sources_for(&Pick::System, &nodes, "alsa_output.hdmi", "mic", None)[0].id, 40);
+        assert!(sys::sources_for(&Pick::App("Lavf61.7.100".into()), &nodes, "", "", None).is_empty(), "never our own recording");
         let ins: Vec<&sys::Port> = ports.iter().filter(|p| p.node == 80).collect();
         let outs: Vec<&sys::Port> = ports.iter().filter(|p| p.node == 50).collect();
         assert_eq!(sys::pairs(&outs, &ins), vec![(51, 81), (52, 82)]);

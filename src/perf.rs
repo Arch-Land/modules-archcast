@@ -73,6 +73,8 @@ fn opts(p: &Profile, encoder: &str) -> MediaOpts {
         record_to: None,
         audio: false,
         audio_from: String::new(),
+        audio_isolate: true,
+        audio_exclude: String::new(),
     }
 }
 
@@ -128,8 +130,8 @@ pub fn best_encoder(p: &Profile, pref: &str) -> Option<(Enc, f64)> {
         .max_by(|a, b| a.1.total_cmp(&b.1))
 }
 
-/// Frames per second this PC decodes the profile's format at (software, as the video window
-/// does), using a short sample made with any working encoder.
+/// Frames per second this PC decodes the profile's format at (software, with the threads the
+/// video window uses), using a short sample made with any working encoder.
 pub fn bench_decode(p: &Profile) -> Option<f64> {
     let dir = std::env::temp_dir().join(format!("archcast-check-{}", std::process::id()));
     std::fs::create_dir_all(&dir).ok()?;
@@ -146,7 +148,10 @@ pub fn bench_decode(p: &Profile) -> Option<f64> {
     let made = timed(&a, Duration::from_secs(180)).is_some();
     let r = made
         .then(|| {
-            let mut d = s(&["-hide_banner", "-loglevel", "error", "-threads", "0", "-i"]);
+            // as many decoder threads as the video window will use for this stream
+            let info = media::StreamInfo { width: p.width, fps: p.fps, kbit: p.mbit as u64 * 1000 };
+            let threads = media::decode_threads(Some(info), false).to_string();
+            let mut d = s(&["-hide_banner", "-loglevel", "error", "-threads", &threads, "-i"]);
             d.push(sample.to_string_lossy().into());
             d.extend(s(&["-f", "null", "-"]));
             timed(&d, Duration::from_secs(60)).map(|t| frames(p) as f64 / t.max(0.01))

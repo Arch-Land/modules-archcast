@@ -54,6 +54,8 @@ const T_CHAT: u8 = 5;
 /// Control messages (hardware info, speed test, clock comparison), sealed with the same
 /// end-to-end keys as the video: nothing of it is readable or forgeable on the way.
 const T_CTRL: u8 = 6;
+/// Voice chat (Opus in RTP), sealed with the same end-to-end keys as the video.
+const T_VOICE: u8 = 7;
 /// Protocol 3 (0.5): video/sound encrypted by archcast with post-quantum session keys.
 const MAGIC: &[u8; 3] = b"AC3";
 /// 0.2-0.4: refused with a clear "update archcast" message.
@@ -65,6 +67,12 @@ pub const WINDOW_SECS: u64 = 12;
 const LOW_TTL_SECS: u64 = 3;
 pub const PORT_SLOTS: u16 = 8;
 const KEEPALIVE: Duration = Duration::from_secs(1);
+/// Socket buffers for the media relay. The OS default (64 KB on Windows) holds only a few
+/// milliseconds of a 20-50 Mbit/s stream: a keyframe, or a moment where this thread is not
+/// scheduled, then overflows it and packets are lost before SRT ever sees them. Lost packets that
+/// can't be resent in time are what made fast-moving pictures (videos, games) freeze and the
+/// sound cut out. 8 MB holds over a second at 50 Mbit/s. Linux caps it at `net.core.rmem_max`.
+pub const MEDIA_SOCKET_BUFFER: usize = 8 << 20;
 const LINK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// archcast's wall clock: the system clock, corrected if it was found to be off (see timesync).
@@ -271,6 +279,7 @@ struct Shared {
     crypt: Mutex<Option<Crypt>>,
     /// Where control messages from the friend go (already decrypted and checked).
     ctrl: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
+    voice: Mutex<Option<std::sync::mpsc::SyncSender<Vec<u8>>>>,
 }
 
 impl Shared {
@@ -345,12 +354,15 @@ impl Link {
             peer_ts: Mutex::new(None),
             rtt_ms: AtomicU32::new(0),
             ctrl: Mutex::new(None),
+            voice: Mutex::new(None),
             chat: Mutex::new(None),
             crypt: Mutex::new(None),
         });
         let share_port = UdpSocket::bind("127.0.0.1:0")?.local_addr()?.port();
         let share_sock = UdpSocket::bind("127.0.0.1:0")?;
         let view_sock = UdpSocket::bind("127.0.0.1:0")?;
+        big_buffers(&share_sock);
+        big_buffers(&view_sock);
         let view_port = view_sock.local_addr()?.port();
         let listener: SocketAddr = ([127, 0, 0, 1], share_port).into();
 
@@ -443,6 +455,26 @@ impl Link {
         }
     }
 
+    /// Voice packets from the friend (decrypted) arrive on the returned receiver. Bounded: if
+    /// nobody reads, packets are dropped instead of piling up.
+    pub fn voice_rx(&self) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(256);
+        *self.sh.voice.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    /// Sends one voice packet, end-to-end encrypted. False without keys or path (never in the clear).
+    pub fn send_voice(&self, pkt: &[u8]) -> bool {
+        let Some(p) = self.sh.crypt.lock().unwrap().as_mut().map(|c| c.seal(T_VOICE, pkt)) else { return false };
+        match &*self.sh.wan.lock().unwrap() {
+            Some((wan, to)) => {
+                wan_send(wan, &p, *to);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// New keys for the video and sound (a new epoch); the old ones are destroyed.
     pub fn set_keys(&self, k: LinkKeys) {
         *self.sh.crypt.lock().unwrap() = Some(Crypt::new(k));
@@ -502,13 +534,19 @@ fn pump_local(sock: UdpSocket, kind: u8, learn_app: bool, sh: Arc<Shared>) {
     }
 }
 
-/// Test only: ARCHCAST_TEST_IMPAIR="delay_ms:loss_percent" delays and drops our outgoing packets
-/// once the link is open, to check behaviour on a bad connection without kernel netem.
+/// Test only: ARCHCAST_TEST_IMPAIR="delay_ms:loss_percent[:mbit:queue_kb]" delays and drops our
+/// outgoing packets once the link is open, to check behaviour on a bad connection without kernel
+/// netem. With `mbit`, the packets also go through a model of a home upload: that rate, and a
+/// router queue of `queue_kb` that drops what doesn't fit (a burst sent faster than the upload).
 type Delayed = (Instant, Vec<u8>, UdpSocket, SocketAddr);
 
 struct Impair {
     delay: Duration,
     loss: u32,
+    /// Upload model: bytes per second and queue size in bytes.
+    uplink: Option<(f64, f64)>,
+    /// When the modelled upload is free again.
+    busy_until: Mutex<Instant>,
     tx: Mutex<mpsc::Sender<Delayed>>,
 }
 
@@ -516,8 +554,12 @@ fn impair() -> Option<&'static Impair> {
     static I: OnceLock<Option<Impair>> = OnceLock::new();
     I.get_or_init(|| {
         let v = env::var("ARCHCAST_TEST_IMPAIR").ok()?;
-        let (d, l) = v.split_once(':')?;
-        let (delay, loss): (u64, u32) = (d.parse().ok()?, l.parse().ok()?);
+        let f: Vec<&str> = v.split(':').collect();
+        let (delay, loss): (u64, u32) = (f.first()?.parse().ok()?, f.get(1)?.parse().ok()?);
+        let uplink = match (f.get(2).and_then(|x| x.parse::<f64>().ok()), f.get(3).and_then(|x| x.parse::<f64>().ok())) {
+            (Some(mbit), Some(kb)) if mbit > 0.0 => Some((mbit * 1e6 / 8.0, kb * 1024.0)),
+            _ => None,
+        };
         let (tx, rx) = mpsc::channel::<Delayed>();
         thread::spawn(move || {
             for (due, data, sock, to) in rx {
@@ -525,8 +567,17 @@ fn impair() -> Option<&'static Impair> {
                 let _ = sock.send_to(&data, to);
             }
         });
-        eprintln!("[link] TEST MODE: outgoing packets delayed {delay} ms, {loss}% dropped");
-        Some(Impair { delay: Duration::from_millis(delay), loss, tx: Mutex::new(tx) })
+        eprintln!(
+            "[link] TEST MODE: outgoing packets delayed {delay} ms, {loss}% dropped{}",
+            uplink.map(|(r, q)| format!(", upload {} Mbit/s with a {} KB router queue", r * 8.0 / 1e6, q / 1024.0)).unwrap_or_default()
+        );
+        Some(Impair {
+            delay: Duration::from_millis(delay),
+            loss,
+            uplink,
+            busy_until: Mutex::new(Instant::now()),
+            tx: Mutex::new(tx),
+        })
     })
     .as_ref()
 }
@@ -541,9 +592,29 @@ fn wan_send(sock: &UdpSocket, data: &[u8], to: SocketAddr) {
     if (u16::from_le_bytes(r) as u32) * 100 < i.loss * 65536 {
         return;
     }
-    if let Ok(s) = sock.try_clone() {
-        let _ = i.tx.lock().unwrap().send((Instant::now() + i.delay, data.to_vec(), s, to));
+    let now = Instant::now();
+    let mut due = now + i.delay;
+    if let Some((rate, queue)) = i.uplink {
+        let mut busy = i.busy_until.lock().unwrap();
+        let start = (*busy).max(now);
+        if start.duration_since(now).as_secs_f64() * rate > queue {
+            return; // the router's queue is full: tail drop
+        }
+        *busy = start + Duration::from_secs_f64(data.len() as f64 / rate);
+        due = *busy + i.delay;
     }
+    if let Ok(s) = sock.try_clone() {
+        let _ = i.tx.lock().unwrap().send((due, data.to_vec(), s, to));
+    }
+}
+
+/// Asks for [`MEDIA_SOCKET_BUFFER`]-sized send and receive buffers. Returns what the OS granted
+/// (receive, send); the OS may give less (Linux: `net.core.rmem_max` / `wmem_max`).
+pub fn big_buffers(sock: &UdpSocket) -> (usize, usize) {
+    let s = socket2::SockRef::from(sock);
+    let _ = s.set_recv_buffer_size(MEDIA_SOCKET_BUFFER);
+    let _ = s.set_send_buffer_size(MEDIA_SOCKET_BUFFER);
+    (s.recv_buffer_size().unwrap_or(0), s.send_buffer_size().unwrap_or(0))
 }
 
 fn describe(flags: u8) -> String {
@@ -566,6 +637,7 @@ fn manager(cfg: LinkCfg, sh: Arc<Shared>, share_sock: UdpSocket, listener: Socke
     let mut last_log = Instant::now();
     let mut warned_key = false;
     let mut warned_old = false;
+    let mut warned_buf = false;
     let mut last_nonce: Option<[u8; 8]> = None;
     let mut buf = vec![0u8; 65536];
     eprintln!(
@@ -594,6 +666,21 @@ fn manager(cfg: LinkCfg, sh: Arc<Shared>, share_sock: UdpSocket, listener: Socke
             }
         };
         let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
+        let (rcv, snd) = big_buffers(&sock);
+        if !warned_buf && rcv.min(snd) < 1 << 20 {
+            eprintln!(
+                "[link] the OS gave only {} KB of socket buffer (asked for {} MB): fast-moving video may stutter at high \
+                 bitrates.{}",
+                rcv.min(snd) / 1024,
+                MEDIA_SOCKET_BUFFER >> 20,
+                if cfg!(windows) {
+                    ""
+                } else {
+                    " The Arch package allows more; else: sudo sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608"
+                }
+            );
+            warned_buf = true;
+        }
         let normal_ttl = sock.ttl().unwrap_or(64);
         let peer_addr = SocketAddr::new(peer_ip, port);
 
@@ -694,6 +781,15 @@ fn manager(cfg: LinkCfg, sh: Arc<Shared>, share_sock: UdpSocket, listener: Socke
                     last_rx = Instant::now();
                     if let Some(tx) = &*sh.ctrl.lock().unwrap() {
                         let _ = tx.send(pt);
+                    }
+                }
+                T_VOICE => {
+                    let Some(pt) = sh.crypt.lock().unwrap().as_mut().and_then(|c| c.open(&buf[..n])) else {
+                        continue;
+                    };
+                    last_rx = Instant::now();
+                    if let Some(tx) = &*sh.voice.lock().unwrap() {
+                        let _ = tx.try_send(pt);
                     }
                 }
                 T_CHAT => {

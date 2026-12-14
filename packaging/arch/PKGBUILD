@@ -14,6 +14,8 @@ depends=('ffmpeg' 'wf-recorder' 'libpulse' 'curl' 'gcc-libs' 'glibc' 'libglvnd' 
          'libx11' 'libxcursor' 'libxi' 'libxrandr')
 
 makedepends=('cargo')
+# raises net.core.rmem_max/wmem_max so the video relay's sockets can hold a burst (see link.rs)
+install=archcast.install
 options=('!debug')
 
 _root() { realpath "$startdir/../.."; }
@@ -47,4 +49,5 @@ package() {
   install -Dm644 "$root/packaging/arch/archcast.desktop" "$pkgdir/usr/share/applications/archcast.desktop"
   install -Dm644 "$root/packaging/archcast.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/archcast.svg"
   install -Dm644 "$root/README.md" "$pkgdir/usr/share/doc/archcast/README.md"
+  install -Dm644 "$root/packaging/arch/60-archcast.conf" "$pkgdir/usr/lib/sysctl.d/60-archcast.conf"
 }

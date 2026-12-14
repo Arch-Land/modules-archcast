@@ -19,6 +19,7 @@ window or from the command line. No accounts, no servers in the middle.
 - [First start: the shared key](#first-start-the-shared-key)
 - [Connect](#connect)
 - [What you share, and permission](#what-you-share-and-permission)
+- [Voice chat](#voice-chat)
 - [Chat and secrets](#chat-and-secrets)
 - [Quality profiles and performance](#quality-profiles-and-performance)
 - [Plugins (opt-in)](#plugins-opt-in)
@@ -113,12 +114,41 @@ screen. Closing it stops watching.
   picture or the reverse. `archcast sounds` lists them (`--audio-from "app:firefox|mic"`).
   Linux uses a private PipeWire sink that is removed when sharing stops; Windows uses per-app
   loopback (Windows 10 2004 or newer). No admin rights are needed.
+- **Voice calls (Discord & co.):** if you talk on Discord while you share, your friend's voice
+  comes out of your PC, and "Everything I hear" would send it straight back: they would hear
+  themselves. So by default "Everything I hear" leaves out **voice chat apps** (Discord, Vesktop,
+  TeamSpeak, Mumble, Zoom, Teams, Slack, Skype, Signal, Telegram, WhatsApp, Element, Guilded, and
+  Chromium's WebRTC voice engine) **and archcast's own players** (the friend's video window and
+  voice chat). Settings → Sound → *Voice calls* edits the list or turns it off
+  (`--audio-exclude "discord|mumble"`, `--no-audio-isolation`). An app you tick by name is always
+  shared. How: on Windows every app that plays sound is recorded on its own (process loopback)
+  and mixed, new apps join within a second or two; on Linux the apps' streams are linked into the
+  private PipeWire sink instead of recording the output device. A call in a **browser tab** is the
+  same app as the video in the next tab: use the desktop app for the call, or share only the
+  video's tab (`stream:` pick). If per-app recording isn't possible (Windows older than 10 2004,
+  Linux without `pw-link`), archcast says so and shares everything you hear.
 - **Hyprland:** windows are captured as their area on screen, so the window must be on a visible
   workspace (archcast tells you if it isn't). If Hyprland's permission system is on
   (`ecosystem:enforce_permissions`), allow wf-recorder when asked, or add
   `permission = /usr/bin/wf-recorder, screencopy, allow` to hyprland.conf. A wrong monitor name is
   reported with the list of connected monitors.
 - **Windows** has no system prompt for screen capture; archcast's own question is the safeguard.
+
+## Voice chat
+
+Turn on **Voice chat** on the Home page (or connect with `--voice`) to talk while connected, with
+or without screen sharing. **Mute** closes the microphone at once.
+
+- **Off at every start.** Your microphone is opened only while voice chat is on and you are not
+  muted. You hear your friend only while you have voice chat on too, like joining a call.
+- **End-to-end encrypted like the video.** Opus (speech mode, 32 kbit/s, 20 ms packets) is sealed
+  packet by packet with the post-quantum session keys (ChaCha20-Poly1305, keys from X25519 +
+  ML-KEM-1024, replay protection). Nothing is sent before those keys exist, and nothing in the clear.
+- **Local hardening.** Between archcast and ffmpeg/ffplay, sound only travels on 127.0.0.1.
+  archcast relays only packets from ffmpeg's own port, and checks every packet from the friend
+  (authentic, fresh, Opus, small) before playing it.
+- **Nothing is kept.** Nothing is recorded or logged. The small session file for the player lives in
+  a private temporary folder that is deleted when voice chat stops.
 
 ## Chat and secrets
 
@@ -169,8 +199,40 @@ Each profile is then marked **recommended**, **runs well** or **limited**, with 
 (e.g. "the viewer decodes only 90 fps", "the viewer's display shows only 144 Hz", "the connection
 carries 60 Mbit/s, this needs about 100"). You can still pick any profile or set the values by hand.
 
-Note: the video window decodes on the CPU. A 12th-gen Core i5 handles 1080p240 and 4K60 in
-HEVC; 4K120 and above may need the check to confirm.
+Note: the video window decodes on the CPU, with as many threads as the stream needs (see below).
+The check measures the decoder with exactly those threads; results from archcast before this
+change were measured with all cores and could recommend more than the video window could play,
+so **run the check again** on both PCs. A 12th-gen Core i5 handles 1080p240 and 4K60 in HEVC;
+4K120 and above may need the check to confirm.
+
+### Smooth video and sound (videos, games)
+
+Desktop apps barely change from frame to frame; a YouTube video or a game changes everything,
+all the time, so the stream runs at its full bitrate with large keyframes. archcast is built for
+that:
+
+- **Paced sending.** The sender spreads its packets at 1.5x the stream's bitrate instead of
+  sending each keyframe at network-card speed; a home router or the provider would drop the end
+  of such a burst. The first keyframe of a stream starts small, too.
+- **Room to resend.** The video buffer is about 4x the round trip + 160 ms (at least 240 ms), so a
+  lost packet can be sent again before its picture is due. Game mode keeps it small instead.
+- **Big socket buffers** on every UDP socket on the way (8 MB), so a burst is never lost inside
+  the PC. Linux limits these to `net.core.rmem_max`; the Arch package raises that limit
+  (`/usr/lib/sysctl.d/60-archcast.conf`), and archcast tells you if it is too low.
+- **Gapless sound.** Every captured sound passes a small jitter buffer (40 ms) that absorbs the
+  late, bursty deliveries of a busy PC and follows the sound card's clock without clicks; the
+  sound track's timestamps count samples, so ffmpeg never inserts or drops sound.
+- **Picture and sound in sync** in the video window: the sound is the clock and each picture
+  waits for it (a picture that comes too late is skipped instead of piling up). The sound is held
+  back just as long as the picture needs to be encoded and decoded (about 65 ms at 1080p60,
+  150 ms at 4K60). The window never stops reading because the decoder is busy, so the sound never
+  starves.
+- **Enough decoder threads** for the stream (about 2 at 1080p30, 3 at 1080p60, 8 at 4K60): before,
+  the video window decoded on one core, which is too slow for 4K or fast motion and made both
+  picture and sound stall. The sharer tells the viewer its format (encrypted) before it starts.
+
+Watching together this way adds about a quarter of a second compared with game mode; you will
+hear the friend on Discord a little before you see the video react, which is normal.
 
 ## Clocks
 
@@ -192,8 +254,9 @@ for your user only (no admin) and stay **off until you tick them**. End-to-end e
 stays on.
 
 - **gamemode:** lowest delay for games. The video buffer is about 2.5× the round trip (min 40 ms)
-  instead of 4×, and NVENC uses its fastest preset. On a bad connection, expect a little more
-  stutter.
+  instead of 4× + 160 ms, packets aren't paced, every picture is shown the moment it is decoded
+  (sound and picture each play as they come), and NVENC uses its fastest preset. On a bad
+  connection or with fast-moving pictures, expect more stutter: for watching videos, leave it off.
 - **tailscale:** tailnet devices become contacts. Pick one next to the address field to connect.
   **Send a new key** / **Receive a key** creates a fresh shared key with a tailnet device inside
   archcast, so you never have to send the key through another app:
@@ -220,7 +283,7 @@ Saved automatically. Connection, video and sound settings apply at the next Conn
 | General | theme (dark, light, system), size, reset to defaults (keeps the key and address) |
 | Connection | UDP port, UPnP, clock check, **Tailscale**: status, one-click install and login, your devices with **Use as friend** |
 | Video | quality profiles, performance check, connection speed test; encoder, format (H.264, HEVC, AV1), frames per second (up to 240), bitrate (up to 250 Mbit/s), max width (up to 3840), video buffer, test pattern |
-| Sound | share the computer's sound |
+| Sound | which sounds to share; keep voice chat apps (Discord, ...) out so your friend doesn't hear themselves |
 | Privacy & security | shared key, chat self-destruct default, clipboard clearing time, how your data is protected |
 | Logging | log level, lines kept in memory, destroy the log now |
 
@@ -370,7 +433,8 @@ the window; the chat is window-only). Ctrl+C disconnects. One direction only: `a
 | `--fps 60` / `--bitrate 12M` / `--max-width 2560` | quality vs. upload (up to 240 fps, 250M, 3840) |
 | `--codec h264\|hevc\|av1` | video format (HEVC/AV1: about half the bitrate for the same picture) |
 | `--no-time-check` | don't compare the clock with GitHub's HTTPS time before connecting |
-| `--latency auto` | video buffer: about 4x the round trip (min 80 ms), or fixed ms |
+| `--latency auto` | video buffer: about 4x the round trip + 160 ms (min 240 ms), or fixed ms |
+| `--audio-from L` / `--audio-exclude L` / `--no-audio-isolation` | which sounds; voice chat apps kept out of "everything I hear" (default list, see [Voice calls](#what-you-share-and-permission)); or keep nothing out |
 | `--port 7001` | base UDP port, same on both PCs (uses 7001-7008) |
 | `--no-audio` / `--no-share` / `--no-view` | turn parts off |
 | `--upnp` | ask the router to forward the ports while connected |
@@ -420,9 +484,12 @@ built on demand: add the `run-ci` label.
 ## Limits
 
 - Exactly two people; no remote control.
-- Sound is the whole PC's output (default device when the stream starts).
+- Sound: a call in a browser tab can't be told apart from a video in the same browser (see
+  *Voice calls*); use the voice app's desktop version.
 - Linux sharing needs a wlroots compositor (Hyprland, Sway…); GNOME/KDE are not supported.
 - Watching decodes on the CPU: fine up to 1080p240 / 4K60 on current CPUs; run the check for more.
+- The bitrate is fixed: if the connection carries less than the profile needs, it will stutter.
+  Use **Test connection speed** and pick a profile marked *recommended*.
 - Protocol 3: archcast 0.5 does not talk to 0.4 or older.
 - The Windows builds ship ffmpeg (GPL, BtbN/FFmpeg-Builds); its license is installed as
   `FFMPEG-LICENSE.txt`.

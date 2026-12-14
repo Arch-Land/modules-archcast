@@ -1,5 +1,10 @@
 //! Capture, encoding (hardware when available) and playback, driven by the link state.
 //!
+//! Smooth by default, for videos and games: the sender paces its packets (no keyframe bursts
+//! that a home router drops), the video buffer leaves time to resend what was lost, the viewer
+//! plays picture and sound in sync with a multi-threaded decoder, and every socket on the way
+//! has room for a burst. The "gamemode" plugin trades that safety margin for the lowest delay.
+//!
 //! * Share: when the friend wants to watch, start capture + encoder as an SRT listener on
 //!   127.0.0.1 (the link carries it to the friend). Stop when they stop watching.
 //! * Watch: when the friend is streaming, open ffplay (or ffmpeg for `record`) as the SRT caller.
@@ -55,6 +60,10 @@ pub struct MediaOpts {
     pub audio: bool,
     /// Which sounds (sound.rs `audio_from`); empty = the computer's sound.
     pub audio_from: String,
+    /// Keep voice chat apps and archcast's own players out of "Everything I hear".
+    pub audio_isolate: bool,
+    /// The voice chat apps to keep out (`|`-separated parts of program names).
+    pub audio_exclude: String,
 }
 
 fn s(v: &[&str]) -> Vec<String> {
@@ -73,25 +82,72 @@ fn debug_cmd(prog: &str, args: &[String]) {
 /// (encoder start-up), and the video stream must still be found.
 const PROBESIZE: &str = "65536";
 const ANALYZE_US: &str = "700000";
+/// The friend's stream: a lost first keyframe must not make the video window give up on the
+/// picture (it waits for the next keyframe, at most 2 s away). Nothing read while probing is
+/// kept (`nobuffer`), so this costs no delay, only a slower start when packets were lost.
+const VIEW_PROBESIZE: &str = "8000000";
+const VIEW_ANALYZE_US: &str = "3000000";
 
-/// Encoder buffer of half a second ("4M" -> "2000k"): a smaller buffer = less queueing delay.
-fn half_second(bitrate: &str) -> String {
-    match bitrate.trim_end_matches(['M', 'm']).parse::<u64>() {
-        Ok(mbit) => format!("{}k", mbit * 500),
-        Err(_) => bitrate.to_string(),
+/// "12M" -> 12000, "2500k" -> 2500 (kbit/s).
+pub fn bitrate_kbit(b: &str) -> Option<u64> {
+    let t = b.trim();
+    let (num, mul) = match t.chars().last()? {
+        'M' | 'm' => (&t[..t.len() - 1], 1000.0),
+        'k' | 'K' => (&t[..t.len() - 1], 1.0),
+        _ => (t, 0.001),
+    };
+    num.trim().parse::<f64>().ok().map(|v| (v * mul) as u64).filter(|v| *v > 0)
+}
+
+/// Encoder rate-control buffer: how far one frame may go over the average. It bounds the size
+/// of a keyframe, i.e. the burst the connection must carry. A quarter second keeps fast-moving
+/// pictures sharp while the paced sender ([`pace_bytes_per_s`]) drains a keyframe in ~1/6 s.
+/// Game mode keeps half a second (it doesn't pace).
+fn vbv(m: &MediaOpts) -> String {
+    let ms = if m.gamemode { 500 } else { 250 };
+    match bitrate_kbit(&m.bitrate) {
+        Some(k) => format!("{}k", (k * ms / 1000).max(100)),
+        None => m.bitrate.clone(),
     }
 }
 
+/// How full the rate-control buffer starts (bits): a quarter. Otherwise the very first keyframe
+/// may use the whole buffer, the biggest burst of the stream, right when SRT has not measured the
+/// connection yet: the first second of every stream was where pictures broke up most.
+fn vbv_init_bits(m: &MediaOpts) -> Option<u64> {
+    let ms = if m.gamemode { 500 } else { 250 };
+    bitrate_kbit(&m.bitrate).map(|k| k * ms / 4)
+}
+
 /// SRT receive buffer (ms). Fixed if set, else automatic from the measured round-trip time:
-/// about 4 x RTT leaves room for retransmissions (SRT's guidance), min 80 ms, max 2 s.
+/// room for two or three resends of a lost packet plus a paced keyframe, min 240 ms, max 2 s.
+/// That is what keeps videos and games from freezing on an ordinary home connection; a quarter
+/// second more delay doesn't matter when you watch together.
 pub fn srt_latency_ms(fixed: u32, rtt_ms: Option<u32>) -> u32 {
     if fixed > 0 {
         return fixed;
     }
     match rtt_ms {
-        Some(r) => (r * 4 + 20).clamp(80, 2000),
-        None => 200,
+        Some(r) => (r * 4 + 160).clamp(240, 2000),
+        None => 400,
     }
+}
+
+/// Sender pacing (bytes/s, SRT `maxbw`): 1.5 x the stream's bitrate, at least 4 Mbit/s more.
+/// Without it a keyframe leaves at network-card speed and a home router or the provider drops
+/// the end of the burst (it can only send at the upload's speed); with it, the burst is spread
+/// over ~1/6 s and resends still have room. Measured with a modelled 24 Mbit/s upload carrying
+/// a 16 Mbit/s stream at 1 % loss: unpaced, 1700 packets came too late in 15 s; paced, none.
+pub fn pace_bytes_per_s(kbit: u64) -> u64 {
+    let b = kbit * 1000 / 8;
+    (b * 3 / 2).max(b + 500_000)
+}
+
+/// SRT buffer (bytes) for one direction: the video buffer plus a second, with a margin; at least
+/// SRT's default (~12 MB), at most what its flow window allows.
+pub fn srt_buffer_bytes(kbit: u64, latency_ms: u32) -> u64 {
+    let b = kbit * 1000 / 8;
+    (b * (latency_ms as u64 + 1000) / 1000 * 5 / 4).clamp(12 << 20, 32 << 20)
 }
 
 /// Game mode: about 2.5 x RTT (min 40 ms, max 1 s): less delay, less room for resends.
@@ -105,13 +161,87 @@ pub fn game_latency_ms(fixed: u32, rtt_ms: Option<u32>) -> u32 {
     }
 }
 
-fn srt_params(m: &MediaOpts, link: &Link) -> String {
-    let lat = if m.gamemode { game_latency_ms(m.latency_ms, link.rtt_ms()) } else { srt_latency_ms(m.latency_ms, link.rtt_ms()) };
-    format!(
+fn latency_ms(m: &MediaOpts, rtt_ms: Option<u32>) -> u32 {
+    if m.gamemode { game_latency_ms(m.latency_ms, rtt_ms) } else { srt_latency_ms(m.latency_ms, rtt_ms) }
+}
+
+/// SRT options. `send`: this side sends the stream; `kbit`: the stream's bitrate, if known.
+fn srt_params(m: &MediaOpts, rtt_ms: Option<u32>, send: bool, kbit: Option<u64>) -> String {
+    let lat = latency_ms(m, rtt_ms);
+    let mut p = format!(
         "transtype=live&latency={}&pbkeylen=32&enforced_encryption=1&passphrase={}",
         lat as u64 * 1000,
         m.srt_pass
-    )
+    );
+    // the UDP socket between ffmpeg/ffplay and archcast: room for a burst (see link.rs)
+    p.push_str(&format!("&recv_buffer_size={0}&send_buffer_size={0}", crate::link::MEDIA_SOCKET_BUFFER));
+    if let Some(k) = kbit {
+        p.push_str(&format!("&{}={}", if send { "sndbuf" } else { "rcvbuf" }, srt_buffer_bytes(k, lat)));
+        if send && !m.gamemode {
+            p.push_str(&format!("&maxbw={}", pace_bytes_per_s(k)));
+        }
+    }
+    p
+}
+
+// ---------------------------------------------------------------------------------------------
+// What the sharer tells the viewer about its stream
+// ---------------------------------------------------------------------------------------------
+
+/// The sharer's stream, sent over the encrypted control channel before it starts
+/// (`stream WIDTH FPS KBIT CODEC`), so the viewer can size its decoder and buffers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StreamInfo {
+    pub width: u32,
+    pub fps: u32,
+    pub kbit: u64,
+}
+
+impl StreamInfo {
+    pub fn of(m: &MediaOpts) -> StreamInfo {
+        StreamInfo { width: m.max_width.max(320), fps: m.fps.max(1), kbit: bitrate_kbit(&m.bitrate).unwrap_or(4000) }
+    }
+
+    pub fn message(&self, codec: Codec) -> String {
+        format!("stream {} {} {} {}", self.width, self.fps, self.kbit, codec.key())
+    }
+
+    /// From the message's words; values outside archcast's own limits are refused.
+    pub fn parse(w: &[String]) -> Option<StreamInfo> {
+        let n = |i: usize| w.get(i).and_then(|x| x.parse::<u64>().ok());
+        let (width, fps, kbit) = (n(1)?, n(2)?, n(3)?);
+        ((320..=7680).contains(&width) && (1..=MAX_FPS as u64).contains(&fps) && (100..=MAX_MBIT as u64 * 1000).contains(&kbit))
+            .then_some(StreamInfo { width: width as u32, fps: fps as u32, kbit })
+    }
+}
+
+static PEER_STREAM: Mutex<Option<StreamInfo>> = Mutex::new(None);
+
+/// control.rs: the friend described the stream they are about to send.
+pub fn set_peer_stream(i: StreamInfo) {
+    *PEER_STREAM.lock().unwrap() = Some(i);
+}
+
+fn peer_stream() -> Option<StreamInfo> {
+    *PEER_STREAM.lock().unwrap()
+}
+
+/// Decoder threads for the video window. More threads decode more pixels per second, but each
+/// one holds back a frame (frame threading), so: as many as the stream needs with a 2x margin
+/// (game mode: 1x), not more. About 2 for 1080p30, 3 for 1080p60, 8 for 4K60.
+pub fn decode_threads(info: Option<StreamInfo>, fast: bool) -> u32 {
+    let cores = thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(4);
+    decode_threads_on(info, fast, cores)
+}
+
+/// [`decode_threads`] on a PC with `cores` cores.
+fn decode_threads_on(info: Option<StreamInfo>, fast: bool, cores: u32) -> u32 {
+    let Some(i) = info else { return if fast { 2 } else { 4 }.min(cores) };
+    let w = i.width as f64;
+    // in units of 1080p60
+    let load = w * w * 9.0 / 16.0 * i.fps as f64 / (1920.0 * 1080.0 * 60.0);
+    let t = if fast { (load.ceil() as u32 + 1).min(6) } else { ((load * 2.0).ceil() as u32 + 1).clamp(2, 8) };
+    t.clamp(1, cores.max(1))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -211,7 +341,7 @@ impl Enc {
         let w = m.max_width.max(320);
         let scale = format!("{pre_filter}scale='trunc(min({w},iw)/2)*2':-2");
         let b = m.bitrate.clone();
-        let buf = half_second(&b);
+        let buf = vbv(m);
         let gop = (m.fps * 2).to_string();
         let name = self.codec(m.codec);
         let mut a: Vec<String> = vec!["-vf".into()];
@@ -254,6 +384,9 @@ impl Enc {
             }
         }
         a.extend(["-g".into(), gop]);
+        if let Some(bits) = vbv_init_bits(m) {
+            a.extend(["-rc_init_occupancy".into(), bits.to_string()]);
+        }
         if !(m.codec == Codec::Av1 && *self == Enc::Cpu) {
             a.extend(s(&["-bf", "0"]));
         }
@@ -279,28 +412,31 @@ impl Enc {
                     a.extend(p(kv.to_string()));
                 }
                 a.extend(p(format!("maxrate={b}")));
-                a.extend(p(format!("bufsize={}", half_second(b))));
+                a.extend(p(format!("bufsize={}", vbv(m))));
             }
             Enc::Nvenc => {
                 a.extend(["-x".into(), "yuv420p".into()]);
-                let preset = if m.fps > 120 || m.max_width > 2560 { "preset=p2" } else { "preset=p4" };
+                let preset = if m.gamemode { "preset=p1" } else if m.fps > 120 || m.max_width > 2560 { "preset=p2" } else { "preset=p4" };
                 for kv in [preset, "tune=ll", "zerolatency=1", "rc=cbr"] {
                     a.extend(p(kv.into()));
                 }
                 a.extend(p(format!("b={b}")));
                 a.extend(p(format!("maxrate={b}")));
-                a.extend(p(format!("bufsize={}", half_second(b))));
+                a.extend(p(format!("bufsize={}", vbv(m))));
             }
             Enc::Vaapi(dev) => {
                 a.extend(["-d".into(), dev.clone()]);
                 a.extend(p("rc_mode=CBR".into()));
                 a.extend(p(format!("b={b}")));
                 a.extend(p(format!("maxrate={b}")));
-                a.extend(p(format!("bufsize={}", half_second(b))));
+                a.extend(p(format!("bufsize={}", vbv(m))));
             }
             Enc::Qsv | Enc::Amf => {}
         }
         a.extend(p(format!("g={}", m.fps * 2)));
+        if let Some(bits) = vbv_init_bits(m) {
+            a.extend(p(format!("rc_init_occupancy={bits}")));
+        }
         if !(m.codec == Codec::Av1 && *self == Enc::Cpu) {
             a.extend(p("bf=0".into()));
         }
@@ -432,6 +568,13 @@ impl Capture {
                 // moments. Paced by the `realtime` filter (`-re` doesn't pace wall-clock stamped
                 // inputs, which is how the stream is stamped when it carries sound).
                 let flash = "drawbox=x=0:y=0:w=iw:h=ih/6:color=white:t=fill:enable='lt(mod(t,1),0.1)',";
+                // ARCHCAST_TEST_NOISE=1: moving noise over the pattern, as hard to compress as a
+                // fast game or video (tests full-bitrate streams)
+                let flash = if std::env::var_os("ARCHCAST_TEST_NOISE").is_some() {
+                    format!("{flash}noise=alls=30:allf=t,")
+                } else {
+                    flash.to_string()
+                };
                 (s(&["-f", "lavfi", "-i", &format!("testsrc2=size=1280x720:rate={fps},realtime")]), format!("{flash}{clock}"))
             }
             Capture::Blank => (s(&["-f", "lavfi", "-i", "color=c=black:s=640x360:r=5"]), String::new()),
@@ -589,7 +732,8 @@ impl Wayland {
 }
 
 fn share_url(link: &Link, m: &MediaOpts) -> String {
-    format!("srt://127.0.0.1:{}?mode=listener&{}", link.share_port, srt_params(m, link))
+    let kbit = bitrate_kbit(&m.bitrate);
+    format!("srt://127.0.0.1:{}?mode=listener&{}", link.share_port, srt_params(m, link.rtt_ms(), true, kbit))
 }
 
 fn spawn_stream(link: &Link, m: &MediaOpts, cap: &Capture, enc: &Enc, wl: &mut Option<Wayland>,
@@ -611,7 +755,7 @@ fn spawn_stream(link: &Link, m: &MediaOpts, cap: &Capture, enc: &Enc, wl: &mut O
         match av {
             Some(x) => {
                 a.extend(x.video_input_opts(wayland_video_lag(m)));
-                a.extend(s(&["-f", "mpegts", "-i", "-"]));
+                a.extend(s(&["-thread_queue_size", "64", "-f", "mpegts", "-i", "-"]));
                 a.extend(x.input_args());
                 a.extend(x.output_args());
                 a.extend(s(&["-c:v", "copy"]));
@@ -631,6 +775,9 @@ fn spawn_stream(link: &Link, m: &MediaOpts, cap: &Capture, enc: &Enc, wl: &mut O
     if let Some(x) = av {
         a.extend(x.video_input_opts(0.0));
     }
+    // room between capture and encoder: a frame that takes long to encode (a scene change)
+    // never blocks the capture
+    a.extend(s(&["-thread_queue_size", "64"]));
     a.extend(input);
     if let Some(x) = av {
         a.extend(x.input_args());
@@ -650,9 +797,27 @@ fn wayland_video_lag(m: &MediaOpts) -> f64 {
     1.0 / m.fps.max(1) as f64 + 0.010
 }
 
+fn audio_opts(m: &MediaOpts) -> audio::Opts {
+    let mut o = audio::Opts::new(m.audio_isolate, &m.audio_exclude);
+    o.sync_delay_ms = sync_delay_ms(m);
+    o
+}
+
+/// How much longer the picture takes than the sound to reach the viewer's screen: the frames
+/// its decoder threads hold ([`decode_threads`], as the viewer will pick them), one for encoding
+/// and decoding, and a margin. The sound is held back that much (see audio::Opts). Game mode
+/// shows pictures as they come, so there's nothing to wait for.
+pub fn sync_delay_ms(m: &MediaOpts) -> u32 {
+    if m.gamemode {
+        return 0;
+    }
+    let threads = decode_threads_on(Some(StreamInfo::of(m)), false, 8);
+    threads * 1000 / m.fps.max(1) + 15
+}
+
 /// Starts this stream's sound, if any. A failure only costs the sound.
-fn start_audio(src: Option<&audio::Source>) -> Option<audio::Live> {
-    match audio::Live::start(src?) {
+fn start_audio(src: Option<&audio::Source>, m: &MediaOpts) -> Option<audio::Live> {
+    match audio::Live::start(src?, &audio_opts(m)) {
         Ok(l) => Some(l),
         Err(e) => {
             eprintln!("[share] sound not shared this time ({e}); sending video only");
@@ -737,7 +902,7 @@ pub fn share_loop(link: &Link, m: &MediaOpts) {
             eprintln!("[share] preparing the encoder...");
             let enc = pick_encoder(m, &cap);
             event("encoder", &enc.label());
-            let sound = audio::pick(m.audio, m.test_source, &m.audio_from);
+            let sound = audio::pick(m.audio, m.test_source, &m.audio_from, &audio_opts(m));
             (enc, sound)
         });
         eprintln!("[share] sharing {}; capture: {}; encoder: {}", target.label(), cap.label(), enc.label());
@@ -748,13 +913,20 @@ pub fn share_loop(link: &Link, m: &MediaOpts) {
             eprintln!(
                 "[share] round trip {} -> video buffer {} ms",
                 rtt.map(|r| format!("{r} ms")).unwrap_or_else(|| "unknown".into()),
-                if m.gamemode { game_latency_ms(0, rtt) } else { srt_latency_ms(0, rtt) }
+                latency_ms(m, rtt)
             );
-            if m.gamemode {
-                eprintln!("[share] game mode: lowest delay (still end-to-end encrypted)");
-            }
         }
-        let av = start_audio(sound.as_ref());
+        if m.gamemode {
+            eprintln!("[share] game mode: lowest delay (still end-to-end encrypted)");
+        } else if let Some(k) = bitrate_kbit(&m.bitrate) {
+            eprintln!("[share] sending paced at up to {} Mbit/s (smooth mode)", pace_bytes_per_s(k) * 8 / 1_000_000);
+        }
+        // the viewer sizes its decoder and buffers from this (sent a few times: it's UDP)
+        let info = StreamInfo::of(m).message(m.codec);
+        for _ in 0..3 {
+            link.send_ctrl(info.as_bytes());
+        }
+        let av = start_audio(sound.as_ref(), m);
         let mut p = match spawn_stream(link, m, &cap, enc, &mut wl, av.as_ref()) {
             Ok(p) => p,
             Err(e) => {
@@ -872,22 +1044,46 @@ fn missing_hint(e: &io::Error) -> &'static str {
 // Watch / record
 // ---------------------------------------------------------------------------------------------
 
-fn spawn_viewer(link: &Link, m: &MediaOpts) -> io::Result<Proc> {
-    let url = format!("srt://127.0.0.1:{}?mode=caller&connect_timeout=4000&{}", link.view_port, srt_params(m, link));
+fn spawn_viewer(link: &Link, m: &MediaOpts, info: Option<StreamInfo>) -> io::Result<Proc> {
+    let url = format!(
+        "srt://127.0.0.1:{}?mode=caller&connect_timeout=4000&{}",
+        link.view_port,
+        srt_params(m, link.rtt_ms(), false, info.map(|i| i.kbit))
+    );
     if let Some(out) = &m.record_to {
         let mut a = s(&["-hide_banner", "-loglevel", "warning", "-stats", "-stats_period", "2", "-y",
-                            "-probesize", PROBESIZE, "-analyzeduration", ANALYZE_US, "-f", "mpegts", "-i"]);
+                            "-probesize", VIEW_PROBESIZE, "-analyzeduration", VIEW_ANALYZE_US, "-f", "mpegts", "-i"]);
         a.push(url);
         a.extend(s(&["-c", "copy", out]));
         debug_cmd("ffmpeg", &a);
         return Proc::spawn(hidden_cmd(tool("ffmpeg")).args(&a), Graceful::QuitKey);
     }
-    let mut a = s(&["-hide_banner", "-loglevel", "warning", "-nostats", "-window_title", "archcast: friend's screen",
-                    "-fflags", "nobuffer", "-flags", "low_delay", "-framedrop", "-autoexit", "-vf", "setpts=0",
-                    "-probesize", PROBESIZE, "-analyzeduration", ANALYZE_US, "-f", "mpegts", "-i"]);
-    a.push(url);
+    let a = viewer_args(&url, info, m.gamemode);
     debug_cmd("ffplay", &a);
     Proc::spawn(hidden_cmd(tool("ffplay")).args(&a).stdin(Stdio::null()), Graceful::Kill)
+}
+
+/// The video window (ffplay).
+/// * Smooth (default): picture and sound play on their timestamps, in sync, with the sound as
+///   the clock; a picture that comes too late is skipped instead of piling up. SRT already
+///   delivers everything at a steady delay, so nothing waits beyond that.
+/// * Game mode: each picture is shown the moment it is decoded (`setpts=0`), sound as it comes.
+///
+/// Both: a decoder with enough threads for the stream ([`decode_threads`]; `low_delay`, which
+/// turns frame threading off, only when one thread is enough) and no input limit (`-infbuf`: a
+/// slow moment of the decoder must never stop the reading, or the sound would starve too).
+fn viewer_args(url: &str, info: Option<StreamInfo>, fast: bool) -> Vec<String> {
+    let threads = decode_threads(info, fast);
+    let mut a = s(&["-hide_banner", "-loglevel", "warning", "-nostats", "-window_title", "archcast: friend's screen",
+                    "-fflags", "nobuffer", "-infbuf", "-framedrop", "-autoexit", "-threads", &threads.to_string()]);
+    if threads == 1 {
+        a.extend(s(&["-flags", "low_delay"]));
+    }
+    if fast {
+        a.extend(s(&["-vf", "setpts=0"]));
+    }
+    a.extend(s(&["-probesize", VIEW_PROBESIZE, "-analyzeduration", VIEW_ANALYZE_US, "-f", "mpegts", "-i", url]));
+    a
 }
 
 /// Runs until stop: shows (or records) the friend's screen whenever they stream.
@@ -912,7 +1108,22 @@ pub fn view_loop(link: &Link, m: &MediaOpts) -> bool {
             link.wait_change(Duration::from_millis(500));
             continue;
         }
-        let mut p = match spawn_viewer(link, m) {
+        // the sharer describes its stream just before it starts (older versions don't)
+        let wait = Instant::now();
+        while peer_stream().is_none() && wait.elapsed() < Duration::from_millis(700) && !stopping() {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let info = peer_stream();
+        if m.record_to.is_none() {
+            eprintln!(
+                "[view] {}; decoder threads: {}; {}",
+                info.map(|i| format!("friend streams up to {} px wide at {} fps, {} Mbit/s", i.width, i.fps, i.kbit / 1000))
+                    .unwrap_or_else(|| "friend's stream format unknown (older archcast)".into()),
+                decode_threads(info, m.gamemode),
+                if m.gamemode { "game mode: each picture shown at once" } else { "picture and sound in sync" }
+            );
+        }
+        let mut p = match spawn_viewer(link, m, info) {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("[{what}] cannot start: {e}{}", missing_hint(&e));
@@ -980,11 +1191,83 @@ mod tests {
     #[test]
     fn auto_latency() {
         assert_eq!(srt_latency_ms(300, Some(5)), 300);
-        assert_eq!(srt_latency_ms(0, Some(1)), 80);
-        assert_eq!(srt_latency_ms(0, Some(40)), 180);
+        assert_eq!(srt_latency_ms(0, Some(1)), 240);
+        assert_eq!(srt_latency_ms(0, Some(40)), 320);
         assert_eq!(srt_latency_ms(0, Some(5000)), 2000);
-        assert_eq!(srt_latency_ms(0, None), 200);
-        assert_eq!(half_second("4M"), "2000k");
+        assert_eq!(srt_latency_ms(0, None), 400);
+        assert_eq!(game_latency_ms(0, Some(10)), 40);
+    }
+
+    fn opts(bitrate: &str, gamemode: bool) -> MediaOpts {
+        MediaOpts {
+            fps: 60,
+            bitrate: bitrate.into(),
+            max_width: 1920,
+            monitor: None,
+            region: None,
+            encoder: "cpu".into(),
+            codec: Codec::Hevc,
+            test_source: true,
+            latency_ms: 0,
+            gamemode,
+            seconds: None,
+            srt_pass: "x".into(),
+            record_to: None,
+            audio: true,
+            audio_from: String::new(),
+            audio_isolate: true,
+            audio_exclude: String::new(),
+        }
+    }
+
+    #[test]
+    fn bitrates_buffers_and_pacing() {
+        assert_eq!(bitrate_kbit("12M"), Some(12_000));
+        assert_eq!(bitrate_kbit("2500k"), Some(2500));
+        assert_eq!(bitrate_kbit("bogus"), None);
+        assert_eq!(vbv(&opts("12M", false)), "3000k", "a quarter second");
+        assert_eq!(vbv(&opts("12M", true)), "6000k", "game mode: half a second");
+        // 12 Mbit/s = 1.5 MB/s: paced at 2.25 MB/s; 2 Mbit/s: at least 4 Mbit/s more
+        assert_eq!(pace_bytes_per_s(12_000), 2_250_000);
+        assert_eq!(pace_bytes_per_s(2_000), 750_000);
+        assert_eq!(vbv_init_bits(&opts("12M", false)), Some(750_000), "a quarter of the 3000k buffer");
+        assert_eq!(srt_buffer_bytes(6_000, 300), 12 << 20);
+        assert_eq!(srt_buffer_bytes(250_000, 2000), 32 << 20);
+        let send = srt_params(&opts("12M", false), Some(20), true, Some(12_000));
+        assert!(send.contains("&maxbw=2250000") && send.contains("&sndbuf=") && send.contains("latency=240000"), "{send}");
+        assert!(send.contains("recv_buffer_size=8388608"));
+        let game = srt_params(&opts("12M", true), Some(20), true, Some(12_000));
+        assert!(!game.contains("maxbw"), "game mode doesn't pace");
+        let view = srt_params(&opts("12M", false), Some(20), false, None);
+        assert!(!view.contains("rcvbuf") && !view.contains("maxbw"));
+    }
+
+    #[test]
+    fn stream_info_and_viewer() {
+        let m = opts("45M", false);
+        let i = StreamInfo::of(&MediaOpts { max_width: 3840, ..m.clone() });
+        let msg = i.message(Codec::Hevc);
+        assert_eq!(msg, "stream 3840 60 45000 hevc");
+        let w: Vec<String> = msg.split(' ').map(String::from).collect();
+        assert_eq!(StreamInfo::parse(&w), Some(i));
+        let bad: Vec<String> = "stream 99999 60 45000 hevc".split(' ').map(String::from).collect();
+        assert_eq!(StreamInfo::parse(&bad), None);
+        let cores = thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(4);
+        let t = |w: u32, fps: u32, fast: bool| decode_threads(Some(StreamInfo { width: w, fps, kbit: 1000 }), fast);
+        assert_eq!(t(1920, 30, false), 2.min(cores));
+        assert_eq!(t(1920, 60, false), 3.min(cores));
+        assert_eq!(t(3840, 60, false), 8.min(cores));
+        assert_eq!(t(1920, 60, true), 2.min(cores));
+        // smooth: in sync, no setpts; low_delay only with one thread; never a limited input
+        let a = viewer_args("srt://x", Some(StreamInfo { width: 1920, fps: 60, kbit: 12_000 }), false);
+        assert!(a.contains(&"-infbuf".to_string()) && !a.contains(&"setpts=0".to_string()));
+        assert!(cores < 2 || !a.contains(&"low_delay".to_string()), "frame threads stay on");
+        // 1080p60: 3 decoder threads hold 50 ms, +15; 4K60: 8 threads, 133 + 15; game mode: none
+        assert_eq!(sync_delay_ms(&m), 65);
+        assert_eq!(sync_delay_ms(&MediaOpts { max_width: 3840, ..m.clone() }), 148);
+        assert_eq!(sync_delay_ms(&opts("12M", true)), 0);
+        let g = viewer_args("srt://x", None, true);
+        assert!(g.contains(&"setpts=0".to_string()));
     }
 
     #[test]

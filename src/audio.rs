@@ -1,25 +1,32 @@
-//! Sharing the sound the sharer hears (system output), muxed as Opus into the same MPEG-TS
-//! stream as the video so the two stay in sync.
+//! Sharing the sound the sharer hears, muxed as Opus into the same MPEG-TS stream as the video so
+//! the two stay in sync.
 //!
 //! Where the sound comes from:
-//! * Linux: the PulseAudio/PipeWire monitor of the default output, recorded by a small helper
-//!   ffmpeg (10 ms fragments) that writes raw PCM to us.
-//! * Windows: WASAPI loopback (cpal: an input stream on the default *output* device records what
-//!   is played).
+//! * Linux: the PulseAudio/PipeWire monitor of the default output, or archcast's private mix of
+//!   chosen sounds (sound.rs), recorded by a small helper ffmpeg that writes raw PCM to us.
+//! * Windows: WASAPI loopback (cpal), or per-app process loopback (sound.rs), mixed here.
 //! * `--test-source`: a generated beep, once per second. The test pattern flashes a white bar at
 //!   the same moments, so the recording shows whether picture and sound line up.
 //!
-//! All three go the same way: archcast paces the PCM against the wall clock ([`Pacer`]) and
-//! serves it to the encoding ffmpeg over a 127.0.0.1 TCP socket (ffmpeg's stdin is taken by the
-//! "q" stop key). The pacer fills gaps with silence (WASAPI loopback delivers nothing while
-//! nothing plays) and drops a backlog beyond 30 ms (PulseAudio hands over a few hundred ms at
-//! once when recording starts), so the sound is never delayed by more than that.
+//! **Keeping voice chat out.** With isolation on (the default), "Everything I hear" means every
+//! app except voice chat apps (Discord, TeamSpeak, ...) and archcast's own players (the friend's
+//! video and voice). Otherwise the friend would hear themselves: their voice comes out of my
+//! Discord, and my capture would send it straight back. See sound.rs.
 //!
-//! Timestamps: both inputs are stamped with the wall clock when ffmpeg reads them
-//! (`-use_wallclock_as_timestamps`, one origin via `-itsoffset`, `-copyts`), so picture and sound
-//! share one timeline and start together: no sound "pre-roll" ahead of the first picture, which
-//! the viewer's short stream probe could not get past. `aresample=async` turns those stamps
-//! into a gapless sound track (tiny jitter is smoothed, a start-up burst is trimmed).
+//! **Smooth sound under load.** Every captured sound goes through its own jitter buffer
+//! ([`Input`]): a few tens of ms are kept in hand, so the late, bursty deliveries of a busy PC
+//! (a game or a 4K video running) never become gaps. The capture's clock never matches the
+//! wall clock exactly; instead of skipping or inserting samples (clicks), the buffer is read a
+//! tiny bit faster or slower (at most 0.5 %, inaudible) to stay at its level.
+//!
+//! archcast mixes the inputs and serves 48 kHz stereo to the encoding ffmpeg over a 127.0.0.1
+//! TCP socket ([`Feed`]; ffmpeg's stdin is taken by the "q" stop key), exactly as many samples as
+//! the wall clock says, so the sound track is gapless and never drifts from the picture.
+//!
+//! Timestamps: the picture is stamped with the wall clock when ffmpeg reads it; the sound starts
+//! at the wall-clock time of its first packet and then counts samples (`asetpts`), so the sound
+//! track has no stamp jitter (which made ffmpeg insert or drop sound: audible cuts) while both
+//! still share one timeline (`-itsoffset` to one origin, `-copyts`).
 //!
 //! Sound is never required: if it can't be captured, one line is logged and the video goes alone.
 
@@ -32,23 +39,75 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Every timestamp in the stream starts this far above zero: never negative, and the viewer's
-/// ffplay (which shows each picture as soon as it is decoded, `setpts=0`) sees the sound clock
-/// more than 10 s away from the pictures' and so never holds or drops pictures to "sync" them.
-/// Both are played on arrival; they left the sharer together, so they stay together.
+/// Every timestamp in the stream starts this far above zero, so none is ever negative.
 const LEAD_S: f64 = 20.0;
-/// Opus: low-delay mode, 10 ms frames (~12.5 ms algorithmic delay), plenty for music and voices.
-const OPUS: &[&str] = &["-c:a", "libopus", "-b:a", "128k", "-application", "lowdelay", "-frame_duration", "10",
+/// Opus: low-delay mode, 10 ms frames (~12.5 ms algorithmic delay), music quality.
+const OPUS: &[&str] = &["-c:a", "libopus", "-b:a", "160k", "-application", "lowdelay", "-frame_duration", "10",
                         "-ar", "48000", "-ac", "2"];
-const TONE_RATE: u32 = 48_000;
-const TONE_CHANNELS: u16 = 2;
+/// What archcast serves to ffmpeg: 48 kHz stereo, f32.
+pub const RATE: u32 = 48_000;
+pub const CHANNELS: u16 = 2;
+/// Sound kept in hand per captured source (see [`Input`]).
+pub const JITTER_MS: u32 = 40;
+/// Voice chat: speech tolerates less delay; the microphone delivers evenly.
+pub const VOICE_JITTER_MS: u32 = 30;
+/// Voice chat apps kept out of "Everything I hear" by default (matched in the app's program or
+/// name, case ignored: "discord" also covers DiscordCanary.exe and Discord's helpers).
+pub const DEFAULT_EXCLUDE: &str =
+    "discord|vesktop|webcord|teamspeak|ts3client|mumble|skype|zoom|teams|slack|guilded|element|signal|telegram|whatsapp|webrtc voiceengine";
+
+/// How the sound of one stream is captured.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Opts {
+    /// Keep voice chat apps ([`Opts::exclude`]) and archcast's own players out of "Everything I hear".
+    pub isolate: bool,
+    /// Apps to keep out (lowercase parts of program names).
+    pub exclude: Vec<String>,
+    pub jitter_ms: u32,
+    /// Sound held back on top of the jitter buffer so it reaches the viewer no earlier than the
+    /// picture taken at the same moment (the picture spends longer in the encoder and the
+    /// viewer's decoder). The viewer plays sound as it comes and holds each picture until the
+    /// sound reaches it: if the picture came later, it would be skipped as late.
+    pub sync_delay_ms: u32,
+}
+
+impl Opts {
+    pub fn new(isolate: bool, exclude: &str) -> Opts {
+        Opts { isolate, exclude: exclude_list(exclude), jitter_ms: JITTER_MS, sync_delay_ms: 0 }
+    }
+
+    pub fn voice() -> Opts {
+        Opts { isolate: false, exclude: vec![], jitter_ms: VOICE_JITTER_MS, sync_delay_ms: 0 }
+    }
+}
+
+/// "Discord|TeamSpeak.exe| " -> ["discord", "teamspeak"].
+pub fn exclude_list(s: &str) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for e in s.split(['|', ',', ';', '\n']) {
+        let e = e.trim().to_lowercase();
+        let e = e.strip_suffix(".exe").unwrap_or(&e).trim().to_string();
+        if !e.is_empty() && !v.contains(&e) {
+            v.push(e);
+        }
+    }
+    v
+}
+
+/// True if a program (name, binary or path) is one of the apps to keep out.
+pub fn is_excluded(names: &[&str], exclude: &[String]) -> bool {
+    names.iter().any(|n| {
+        let n = n.to_lowercase();
+        !n.is_empty() && exclude.iter().any(|e| n.contains(e.as_str()))
+    })
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Source {
     /// Linux: PulseAudio/PipeWire source name (the default output's monitor).
     #[cfg_attr(windows, allow(dead_code))]
     Pulse(String),
-    /// Windows: WASAPI loopback of the default output device.
+    /// Windows: everything played (loopback; per app with isolation).
     #[cfg_attr(not(windows), allow(dead_code))]
     Loopback,
     /// Generated beep (test source).
@@ -69,7 +128,7 @@ impl Source {
 }
 
 /// What to send as sound for this share, decided once per session. Logs why when none.
-pub fn pick(enabled: bool, test_source: bool, from: &str) -> Option<Source> {
+pub fn pick(enabled: bool, test_source: bool, from: &str, o: &Opts) -> Option<Source> {
     if !enabled {
         eprintln!("[share] sound: off (--no-audio)");
         return None;
@@ -77,7 +136,8 @@ pub fn pick(enabled: bool, test_source: bool, from: &str) -> Option<Source> {
     let picks = crate::sound::parse_list(from);
     let found = if test_source && std::env::var("ARCHCAST_TEST_AUDIO").as_deref() != Ok("system") {
         ffmpeg_has_opus().map(|_| Source::Tone)
-    } else if picks != [crate::sound::Pick::System] {
+    } else if picks != [crate::sound::Pick::System] || (o.isolate && cfg!(not(windows))) {
+        // Linux with isolation: "everything I hear" is built app by app in a private mix
         ffmpeg_has_opus().map(|_| Source::Picked(picks))
     } else {
         ffmpeg_has_opus().and_then(|_| system_source())
@@ -85,6 +145,9 @@ pub fn pick(enabled: bool, test_source: bool, from: &str) -> Option<Source> {
     match found {
         Ok(src) => {
             eprintln!("[share] sound: {}", src.label());
+            if o.isolate && src != Source::Tone && !o.exclude.is_empty() {
+                eprintln!("[share] sound: kept out: archcast's own players, and {}", o.exclude.join(", "));
+            }
             Some(src)
         }
         Err(e) => {
@@ -166,45 +229,58 @@ fn monitor_of(sink: &str) -> String {
 // One stream's sound
 // ---------------------------------------------------------------------------------------------
 
-/// Sound for one ffmpeg stream: the shared time origin, and the PCM feeder if any.
+/// The captured sounds of one stream, mixed by the feed. Capture threads may add and remove
+/// inputs while it runs (Windows: apps that start or stop playing).
+pub type Bus = Arc<Mutex<Vec<Input>>>;
+
+/// Sound for one ffmpeg stream: the shared time origin, and the PCM feeder.
 pub struct Live {
     /// Wall-clock origin (Unix seconds) of all timestamps in this stream.
     origin: f64,
+    /// How long the sound is held (jitter buffer and sync delay): it is stamped this much earlier.
+    jitter_s: f64,
     feed: Feed,
+    /// The captures (dropped after the feed).
+    _guards: Vec<Box<dyn Send>>,
 }
 
 impl Live {
-    pub fn start(src: &Source) -> io::Result<Live> {
+    pub fn start(src: &Source, o: &Opts) -> io::Result<Live> {
         let now = Instant::now();
         let unix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
         let origin = unix - LEAD_S;
-        let cap = match src {
-            Source::Tone => None,
-            #[cfg(windows)]
-            Source::Loopback => Some(loopback::start(false).map_err(io::Error::other)?),
+        let bus: Bus = Arc::new(Mutex::new(Vec::new()));
+        let mut guards: Vec<Box<dyn Send>> = Vec::new();
+        match src {
+            Source::Tone => {}
             #[cfg(not(windows))]
-            Source::Pulse(name) => Some(pulse::start(name)?),
+            Source::Pulse(name) => add(&bus, &mut guards, pulse::start(name)?),
             #[cfg(not(windows))]
-            Source::Picked(v) => {
-                let mix = crate::sound::sys::Mix::start(v.clone()).map_err(io::Error::other)?;
-                let mut c = pulse::start(&mix.monitor)?;
-                let inner = std::mem::replace(&mut c._guard, Box::new(()));
-                c._guard = Box::new((inner, mix)); // the device goes away with the recording
-                Some(c)
-            }
+            Source::Picked(v) => match crate::sound::sys::Mix::start(v.clone(), o) {
+                Ok(mix) => {
+                    add(&bus, &mut guards, pulse::start(&mix.monitor)?);
+                    guards.push(Box::new(mix)); // the device goes away after the recording
+                }
+                Err(e) if v.as_slice() == [crate::sound::Pick::System] => {
+                    eprintln!("[share] sound: cannot keep voice chat apps out ({e}); sharing everything you hear");
+                    add(&bus, &mut guards, pulse::start(&default_monitor())?);
+                }
+                Err(e) => return Err(io::Error::other(e)),
+            },
             #[cfg(windows)]
-            Source::Picked(v) => Some(picked_windows(v).map_err(io::Error::other)?),
+            Source::Loopback => windows_system(o, &bus, &mut guards).map_err(io::Error::other)?,
+            #[cfg(windows)]
+            Source::Picked(v) => picked_windows(v, o, &bus, &mut guards).map_err(io::Error::other)?,
             #[allow(unreachable_patterns)]
             _ => return Err(io::Error::other("this sound source is not available on this system")),
-        };
-        let feed = match cap {
-            None => Feed::start(Pcm::Tone, TONE_RATE, TONE_CHANNELS, now)?,
-            Some(c) => {
-                let (rate, ch) = (c.rate, c.channels);
-                Feed::start(Pcm::Captured(c), rate, ch, now)?
-            }
-        };
-        Ok(Live { origin, feed })
+        }
+        let tone = *src == Source::Tone;
+        // the generated beep needs no jitter buffer, only the sync delay
+        let hold_ms = if tone { o.sync_delay_ms } else { o.jitter_ms + o.sync_delay_ms };
+        let pcm = if tone { Pcm::Tone } else { Pcm::Bus(bus) };
+        let feed = Feed::start(pcm, now, hold_ms)?;
+        let jitter_s = hold_ms as f64 / 1000.0;
+        Ok(Live { origin, jitter_s, feed, _guards: guards })
     }
 
     /// Input options for the video input (before its `-i`): wall-clock stamps on our origin.
@@ -215,22 +291,37 @@ impl Live {
 
     /// The sound input (goes after the video input).
     pub fn input_args(&self) -> Vec<String> {
-        // nothing to probe (the format is given): no start-up delay
-        let mut a: Vec<String> = ["-probesize", "32", "-analyzeduration", "0", "-f", "f32le"]
+        // nothing to probe (the format is given): no start-up delay. A deep queue between
+        // ffmpeg's reading thread and its encoder: a busy moment never blocks the reading.
+        let mut a: Vec<String> = ["-thread_queue_size", "1024", "-probesize", "32", "-analyzeduration", "0", "-f", "f32le"]
             .map(String::from)
             .to_vec();
-        let f = &self.feed;
-        a.extend(["-ar".into(), f.rate.to_string(), "-ac".into(), f.channels.to_string()]);
-        // stamped when the whole packet (4096 bytes) has arrived: its start was that much earlier
-        let packet_s = 4096.0 / (4.0 * f.channels.max(1) as f64 * f.rate.max(1) as f64);
-        a.extend(["-use_wallclock_as_timestamps".into(), "1".into(), "-itsoffset".into(), secs(-(self.origin + packet_s))]);
-        a.extend(["-i".into(), format!("tcp://127.0.0.1:{}", f.port)]);
+        a.extend(["-ar".into(), RATE.to_string(), "-ac".into(), CHANNELS.to_string()]);
+        // The first packet is stamped when it has arrived whole (4096 bytes): its first sample
+        // was captured that much earlier, plus the jitter buffer's delay. The rest of the sound
+        // follows by sample count (see output_args).
+        let packet_s = 4096.0 / (4.0 * CHANNELS as f64 * RATE as f64);
+        a.extend([
+            "-use_wallclock_as_timestamps".into(),
+            "1".into(),
+            "-itsoffset".into(),
+            secs(-(self.origin + packet_s + self.jitter_s)),
+        ]);
+        a.extend(["-i".into(), format!("tcp://127.0.0.1:{}", self.feed.port)]);
         a
     }
 
-    /// Output options: both streams, Opus, keep the shared timestamps.
+    /// The raw PCM input alone (no timestamps), for voice chat.
+    pub fn pcm_input_args(&self) -> Vec<String> {
+        vec!["-probesize".into(), "32".into(), "-analyzeduration".into(), "0".into(), "-f".into(), "f32le".into(),
+             "-ar".into(), RATE.to_string(), "-ac".into(), CHANNELS.to_string(), "-i".into(),
+             format!("tcp://127.0.0.1:{}", self.feed.port)]
+    }
+
+    /// Output options: both streams, Opus, keep the shared timestamps. The sound's stamps come
+    /// from its sample count after the first one: no jitter, no gaps.
     pub fn output_args(&self) -> Vec<String> {
-        let mut a: Vec<String> = ["-map", "0:v:0", "-map", "1:a:0", "-copyts", "-af", "aresample=async=1000:min_hard_comp=0.02"]
+        let mut a: Vec<String> = ["-map", "0:v:0", "-map", "1:a:0", "-copyts", "-af", "asetpts=N/SR/TB+STARTPTS"]
             .map(String::from)
             .to_vec();
         a.extend(OPUS.iter().map(|x| x.to_string()));
@@ -238,49 +329,64 @@ impl Live {
     }
 }
 
-/// Windows: each chosen sound recorded on its own, mixed by archcast.
+/// A capture becomes one input of the mix; it runs as long as the stream.
+#[cfg_attr(windows, allow(dead_code))]
+fn add(bus: &Bus, guards: &mut Vec<Box<dyn Send>>, c: Captured) {
+    bus.lock().unwrap_or_else(|e| e.into_inner()).push(Input::new(c.rate, c.channels, c.queue.clone()));
+    guards.push(Box::new(c));
+}
+
+/// Windows: everything played. With isolation, app by app without the voice chat apps and our
+/// own players; else (or if that's not possible here) the whole output (loopback).
 #[cfg(windows)]
-fn picked_windows(v: &[crate::sound::Pick]) -> Result<Captured, String> {
-    use crate::sound::{Input, MIX_RATE, Mixer, Pick, sys};
-    let mut inputs = Vec::new();
-    let mut guards: Vec<Box<dyn Send>> = Vec::new();
+fn windows_system(o: &Opts, bus: &Bus, guards: &mut Vec<Box<dyn Send>>) -> Result<(), String> {
+    if o.isolate {
+        match crate::sound::sys::system_capture(o.exclude.clone(), bus.clone()) {
+            Ok(g) => {
+                guards.push(g);
+                return Ok(());
+            }
+            Err(e) => eprintln!("[share] sound: cannot keep voice chat apps out ({e}); sharing everything you hear"),
+        }
+    }
+    add(bus, guards, loopback::start(false)?);
+    Ok(())
+}
+
+/// Windows: each chosen sound recorded on its own, mixed by the feed.
+#[cfg(windows)]
+fn picked_windows(v: &[crate::sound::Pick], o: &Opts, bus: &Bus, guards: &mut Vec<Box<dyn Send>>) -> Result<(), String> {
+    use crate::sound::{Pick, sys};
     let mut problems = Vec::new();
     for p in v {
-        let r: Result<Vec<Captured>, String> = match p {
-            Pick::System => loopback::start(false).map(|c| vec![c]),
-            Pick::Mic => loopback::start(true).map(|c| vec![c]),
+        let r: Result<(), String> = match p {
+            Pick::System => windows_system(o, bus, guards),
+            Pick::Mic => loopback::start(true).map(|c| add(bus, guards, c)),
             Pick::App(exe) => {
                 let roots = sys::roots(exe);
                 if roots.is_empty() {
                     Err(format!("{exe} is not running"))
                 } else {
-                    roots
-                        .into_iter()
-                        .map(|pid| sys::app_capture(pid).map(|(queue, g)| Captured { rate: 48_000, channels: 2, queue, _guard: g }))
-                        .collect()
+                    roots.into_iter().try_for_each(|pid| {
+                        sys::app_capture(pid, true).map(|(queue, g)| {
+                            add(bus, guards, Captured { rate: 48_000, channels: 2, queue, _guard: g })
+                        })
+                    })
                 }
             }
             Pick::Stream { app, .. } => Err(format!("single streams of {app} can only be picked on Linux; pick the whole app")),
         };
-        match r {
-            Ok(caps) => {
-                for c in caps {
-                    inputs.push(Input::new(c.rate, c.channels, c.queue.clone()));
-                    guards.push(Box::new(c));
-                }
-            }
-            Err(e) => problems.push(format!("{}: {e}", p.label())),
+        if let Err(e) = r {
+            problems.push(format!("{}: {e}", p.label()));
         }
     }
     for e in &problems {
         eprintln!("[share] sound: {e}");
     }
-    if inputs.is_empty() {
+    if guards.is_empty() {
         return Err("none of the chosen sounds could be recorded".into());
     }
-    let m = Mixer::start(inputs, guards);
-    let queue = m.queue.clone();
-    Ok(Captured { rate: MIX_RATE, channels: 2, queue, _guard: Box::new(m) })
+    Ok(())
 }
 
 fn secs(v: f64) -> String {
@@ -288,7 +394,7 @@ fn secs(v: f64) -> String {
 }
 
 // ---------------------------------------------------------------------------------------------
-// PCM feeder
+// Captured sound, jitter buffer and mixing
 // ---------------------------------------------------------------------------------------------
 
 /// Captured sound: interleaved f32 samples, newest at the back. Dropping it stops the capture.
@@ -312,22 +418,149 @@ fn push_samples(q: &Mutex<VecDeque<f32>>, samples: impl Iterator<Item = f32>, ra
     }
 }
 
-enum Pcm {
-    Tone,
-    Captured(Captured),
-}
+/// More than this beyond the jitter buffer's level is stale (a start-up burst): skipped.
+const STALE_MS: u64 = 150;
+/// Largest speed correction of a jitter buffer (0.5 %: about 9 cents, inaudible).
+const MAX_ADJUST: f64 = 0.005;
 
-/// Serves paced f32le PCM to the one ffmpeg that connects to `127.0.0.1:port`.
-struct Feed {
-    port: u16,
+/// One input of the mix: a capture's queue (any rate, any channel count) read through a jitter
+/// buffer. Before playing it waits until `jitter_ms` of sound is queued; then it keeps that much
+/// in hand by reading a little faster or slower, converting to 48 kHz stereo on the way (linear
+/// interpolation; 5.1/7.1 are folded down so dialogue in the centre channel is kept). When the
+/// capture delivers nothing (Windows delivers nothing while nothing plays), it adds silence and
+/// waits to be full again.
+pub struct Input {
+    /// Lets a capture thread remove its input again.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub id: u64,
     rate: u32,
     channels: u16,
+    queue: Arc<Mutex<VecDeque<f32>>>,
+    /// Fractional read position (input frames) for rate conversion.
+    pos: f64,
+    primed: bool,
+    /// Smoothed number of frames left after a read.
+    level: f64,
+    /// Current speed correction (+ = read faster).
+    adj: f64,
+    left: Vec<f32>,
+    right: Vec<f32>,
+}
+
+impl Input {
+    pub fn new(rate: u32, channels: u16, queue: Arc<Mutex<VecDeque<f32>>>) -> Input {
+        let channels = channels.max(1);
+        let (left, right) = downmix(channels as usize);
+        Input { id: 0, rate: rate.max(1), channels, queue, pos: 0.0, primed: false, level: 0.0, adj: 0.0, left, right }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn with_id(mut self, id: u64) -> Input {
+        self.id = id;
+        self
+    }
+
+    /// Adds `frames` output frames (stereo, [`RATE`]) of this input into `mix`.
+    pub fn pull(&mut self, mix: &mut [f32], frames: usize, jitter_ms: u32) {
+        let ch = self.channels as usize;
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let target = (self.rate as u64 * jitter_ms.max(1) as u64 / 1000).max(2) as usize;
+        let mut avail = q.len() / ch;
+        if !self.primed {
+            if avail < target {
+                return; // still filling: silence
+            }
+            self.primed = true;
+            self.pos = 0.0;
+            self.adj = 0.0;
+            self.level = target as f64;
+        }
+        let stale = target + (self.rate as u64 * STALE_MS / 1000) as usize;
+        if avail > stale {
+            let skip = avail - target;
+            q.drain(..skip * ch);
+            avail -= skip;
+            self.pos = 0.0;
+            self.level = target as f64;
+        }
+        let step = self.rate as f64 / RATE as f64 * (1.0 + self.adj);
+        let (l, r) = (&self.left, &self.right);
+        let at = |q: &VecDeque<f32>, f: usize| {
+            let mut s = (0.0f32, 0.0f32);
+            for c in 0..ch {
+                let v = q[f * ch + c];
+                s.0 += v * l[c];
+                s.1 += v * r[c];
+            }
+            s
+        };
+        for f in 0..frames.min(mix.len() / 2) {
+            let i = self.pos as usize;
+            if i + 1 >= avail {
+                self.primed = false; // ran dry: silence until it is full again
+                break;
+            }
+            let frac = (self.pos - i as f64) as f32;
+            let (a, b) = (at(&q, i), at(&q, i + 1));
+            mix[f * 2] += a.0 + (b.0 - a.0) * frac;
+            mix[f * 2 + 1] += a.1 + (b.1 - a.1) * frac;
+            self.pos += step;
+        }
+        let used = (self.pos as usize).min(avail);
+        q.drain(..used * ch);
+        self.pos -= used as f64;
+        if !self.primed {
+            self.pos = 0.0;
+            return;
+        }
+        // keep the level: a little faster when more is waiting, a little slower when less
+        self.level += ((avail - used) as f64 - self.level) * 0.05;
+        let err = (self.level - target as f64) / target as f64;
+        self.adj = (err * MAX_ADJUST).clamp(-MAX_ADJUST, MAX_ADJUST);
+    }
+}
+
+/// Left/right weights per channel (WAVE channel order: FL FR FC LFE BL BR SL SR).
+fn downmix(ch: usize) -> (Vec<f32>, Vec<f32>) {
+    const H: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    // (left, right) for: front L/R, centre, LFE, left/right surround, back centre
+    let (fl, fr, c, lfe, sl, sr, bc) = ((1.0, 0.0), (0.0, 1.0), (H, H), (0.0, 0.0), (H, 0.0), (0.0, H), (0.5, 0.5));
+    let layout: Vec<(f32, f32)> = match ch {
+        1 => vec![(1.0, 1.0)],
+        2 => vec![fl, fr],
+        3 => vec![fl, fr, c],
+        4 => vec![fl, fr, sl, sr],
+        5 => vec![fl, fr, c, sl, sr],
+        6 => vec![fl, fr, c, lfe, sl, sr],
+        7 => vec![fl, fr, c, lfe, bc, sl, sr],
+        8 => vec![fl, fr, c, lfe, sl, sr, sl, sr],
+        n => {
+            let mut v = vec![fl, fr];
+            v.resize(n, (0.0, 0.0));
+            v
+        }
+    };
+    (layout.iter().map(|x| x.0).collect(), layout.iter().map(|x| x.1).collect())
+}
+
+// ---------------------------------------------------------------------------------------------
+// PCM feeder
+// ---------------------------------------------------------------------------------------------
+
+enum Pcm {
+    Tone,
+    Bus(Bus),
+}
+
+/// Serves paced 48 kHz stereo f32le PCM to the one ffmpeg that connects to `127.0.0.1:port`.
+struct Feed {
+    port: u16,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Feed {
-    fn start(pcm: Pcm, rate: u32, channels: u16, origin: Instant) -> io::Result<Feed> {
+    fn start(pcm: Pcm, origin: Instant, jitter_ms: u32) -> io::Result<Feed> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
         let stop = Arc::new(AtomicBool::new(false));
@@ -335,10 +568,10 @@ impl Feed {
         let thread = thread::spawn(move || {
             if let Some(conn) = accept(&listener, &stop2) {
                 drop(listener); // nobody else gets in
-                serve(conn, pcm, rate, channels, origin, &stop2);
+                serve(conn, pcm, origin, jitter_ms, &stop2);
             }
         });
-        Ok(Feed { port, rate, channels, stop, thread: Some(thread) })
+        Ok(Feed { port, stop, thread: Some(thread) })
     }
 }
 
@@ -364,19 +597,20 @@ fn accept(listener: &TcpListener, stop: &AtomicBool) -> Option<TcpStream> {
     None
 }
 
-fn serve(mut conn: TcpStream, mut pcm: Pcm, rate: u32, channels: u16, origin: Instant, stop: &AtomicBool) {
+/// Wall-clock position in frames.
+fn frames_since(origin: Instant) -> u64 {
+    (origin.elapsed().as_secs_f64() * RATE as f64) as u64
+}
+
+fn serve(mut conn: TcpStream, pcm: Pcm, origin: Instant, jitter_ms: u32, stop: &AtomicBool) {
     let _ = conn.set_nonblocking(false);
     let _ = conn.set_nodelay(true);
     let _ = conn.set_write_timeout(Some(Duration::from_millis(100)));
-    let ch = channels as usize;
-    let mut pacer = Pacer::new(rate);
+    let ch = CHANNELS as usize;
     // start "now": what played before ffmpeg was ready is not sent (it would arrive in one burst)
-    pacer.written = (origin.elapsed().as_secs_f64() * rate as f64) as u64;
-    if let Pcm::Captured(cap) = &pcm {
-        cap.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    }
+    let mut written = frames_since(origin);
     let mut pending: Vec<u8> = Vec::new();
-    let mut samples: Vec<f32> = Vec::new();
+    let mut mix: Vec<f32> = Vec::new();
     while !stop.load(Ordering::SeqCst) {
         if !pending.is_empty() {
             match conn.write(&pending) {
@@ -388,29 +622,32 @@ fn serve(mut conn: TcpStream, mut pcm: Pcm, rate: u32, channels: u16, origin: In
                 Err(_) => return, // ffmpeg ended
             }
         }
-        // Only make more once ffmpeg took the last batch; the pacer then catches up (silence
-        // for time that passed, the capture's backlog trimmed), so the timeline never slips.
+        // Only make more once ffmpeg took the last batch; then exactly what the wall clock says
+        // (a moment where ffmpeg didn't read becomes one bigger batch: the timeline never slips).
         if pending.is_empty() {
-            let target = (origin.elapsed().as_secs_f64() * rate as f64) as u64;
-            samples.clear();
-            match &mut pcm {
-                Pcm::Tone => {
-                    // the generator always has exactly the wall clock's worth ready
-                    let from = pacer.written;
-                    let step = pacer.step(target, target.saturating_sub(from));
-                    for f in from..from + step.real {
-                        samples.extend(std::iter::repeat_n(tone_at(f, rate), ch));
+            let target = frames_since(origin);
+            let n = target.saturating_sub(written).min(RATE as u64 * 2) as usize;
+            if n > 0 {
+                mix.clear();
+                mix.resize(n * ch, 0.0);
+                match &pcm {
+                    Pcm::Tone => {
+                        let held = RATE as u64 * jitter_ms as u64 / 1000;
+                        for (k, f) in (written..written + n as u64).enumerate() {
+                            let v = if f < held { 0.0 } else { tone_at(f - held, RATE) };
+                            mix[k * 2] = v;
+                            mix[k * 2 + 1] = v;
+                        }
+                    }
+                    Pcm::Bus(bus) => {
+                        for i in bus.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+                            i.pull(&mut mix, n, jitter_ms);
+                        }
                     }
                 }
-                Pcm::Captured(cap) => {
-                    let mut q = cap.queue.lock().unwrap_or_else(|e| e.into_inner());
-                    let step = pacer.step(target, (q.len() / ch) as u64);
-                    q.drain(..step.drop as usize * ch);
-                    samples.extend(q.drain(..step.real as usize * ch));
-                    samples.extend(std::iter::repeat_n(0.0, step.silence as usize * ch));
-                }
+                written = target;
+                pending.extend(mix.iter().flat_map(|v| v.clamp(-1.0, 1.0).to_le_bytes()));
             }
-            pending.extend(samples.iter().flat_map(|v| v.to_le_bytes()));
         }
         thread::sleep(Duration::from_millis(5));
     }
@@ -424,42 +661,6 @@ fn tone_at(frame: u64, rate: u32) -> f32 {
     }
     let t = in_second as f64 / rate as f64;
     (0.3 * (2.0 * std::f64::consts::PI * 880.0 * t).sin()) as f32
-}
-
-/// Keeps fed audio on the wall clock: `written` (frames sent) stays within `slack` behind the
-/// wall-clock position `target`, and at most `backlog` captured frames wait.
-#[derive(Debug)]
-pub struct Pacer {
-    pub written: u64,
-    slack: u64,
-    backlog: u64,
-}
-
-/// What to do now: discard the `drop` oldest captured frames, send the next `real` ones, then
-/// `silence` frames.
-#[derive(Debug, PartialEq)]
-pub struct Step {
-    pub real: u64,
-    pub silence: u64,
-    pub drop: u64,
-}
-
-impl Pacer {
-    pub fn new(rate: u32) -> Pacer {
-        let ms = |n: u64| rate as u64 * n / 1000;
-        Pacer { written: 0, slack: ms(30), backlog: ms(30) }
-    }
-
-    pub fn step(&mut self, target: u64, avail: u64) -> Step {
-        let room = target.saturating_sub(self.written);
-        // more waiting than the clock allows plus `backlog`: the oldest is stale, skip it
-        let drop = avail.saturating_sub(room + self.backlog);
-        let real = (avail - drop).min(room);
-        self.written += real;
-        let silence = target.saturating_sub(self.slack).saturating_sub(self.written);
-        self.written += silence;
-        Step { real, silence, drop }
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -638,68 +839,143 @@ mod tests {
     use super::*;
 
     const R: u32 = 48_000;
-    fn ms(n: u64) -> u64 {
-        R as u64 * n / 1000
+    fn ms(n: u64) -> usize {
+        (R as u64 * n / 1000) as usize
+    }
+
+    fn queue() -> Arc<Mutex<VecDeque<f32>>> {
+        Arc::new(Mutex::new(VecDeque::new()))
+    }
+
+    fn push(q: &Arc<Mutex<VecDeque<f32>>>, frames: usize, v: f32) {
+        q.lock().unwrap().extend(std::iter::repeat_n(v, frames * 2));
+    }
+
+    /// Feeds `chunk_ms` chunks with the given timing jitter and capture clock error, pulls 5 ms
+    /// at a time for `secs`; returns (output frames that were silence after the start, max level).
+    fn run(secs: u64, chunk_ms: u64, late_every: u64, late_ms: u64, clock_ppm: i64) -> (usize, usize) {
+        let q = queue();
+        let mut inp = Input::new(R, 2, q.clone());
+        let mut silent = 0;
+        let mut max_level = 0;
+        let mut delivered = 0usize;
+        let mut held_until = 0u64;
+        for tick in 1..=(secs * 1000 / 5) {
+            let now_ms = tick * 5;
+            // frames produced so far by the capture's clock
+            let captured = now_ms as f64 * R as f64 / 1000.0 * (1.0 + clock_ppm as f64 / 1e6);
+            // the capture hands over whole chunks; every `late_every` chunks one is held back
+            let chunk = ms(chunk_ms);
+            if late_every > 0 && (delivered / chunk) as u64 % late_every == late_every - 1 && held_until == 0 {
+                held_until = now_ms + late_ms;
+            }
+            if now_ms >= held_until {
+                held_until = 0;
+                while delivered + chunk <= captured as usize {
+                    push(&q, chunk, 0.5);
+                    delivered += chunk;
+                }
+            }
+            let mut mix = vec![0.0f32; ms(5) * 2];
+            inp.pull(&mut mix, ms(5), JITTER_MS);
+            if now_ms > 200 {
+                silent += mix.chunks(2).filter(|f| f[0] == 0.0).count();
+            }
+            max_level = max_level.max(q.lock().unwrap().len() / 2);
+        }
+        (silent, max_level)
     }
 
     #[test]
-    fn steady_capture_passes_through() {
-        let mut p = Pacer::new(R);
-        let mut queued = 0;
-        for tick in 1..=1000u64 {
-            // capture delivers 10 ms chunks, 10 ms late; we tick every 5 ms
-            let target = ms(5 * tick);
-            if (5 * tick) % 10 == 0 && 5 * tick >= 20 {
-                queued += ms(10);
-            }
-            let s = p.step(target, queued);
-            queued -= s.real + s.drop;
-            assert_eq!(s.drop, 0, "tick {tick}");
-            if tick > 10 {
-                assert_eq!(s.silence, 0, "tick {tick}");
-            }
-            assert!(p.written <= target && p.written + ms(30) >= target);
+    fn steady_capture_plays_without_gaps() {
+        let (silent, max) = run(10, 10, 0, 0, 0);
+        assert_eq!(silent, 0);
+        assert!(max <= ms(JITTER_MS as u64 + 20), "{max}");
+    }
+
+    #[test]
+    fn late_bursty_capture_plays_without_gaps() {
+        // a busy PC: every 7th 10 ms chunk comes 25 ms late, then together with the next ones
+        let (silent, _) = run(20, 10, 7, 25, 0);
+        assert_eq!(silent, 0);
+    }
+
+    #[test]
+    fn clock_drift_is_followed_without_gaps_or_buildup() {
+        for ppm in [-2000, -300, 300, 2000] {
+            let (silent, max) = run(60, 10, 0, 0, ppm);
+            assert_eq!(silent, 0, "{ppm} ppm");
+            assert!(max <= ms(JITTER_MS as u64 + 25), "{ppm} ppm: level grew to {max}");
         }
     }
 
     #[test]
-    fn gaps_become_silence_and_keep_the_timeline() {
-        let mut p = Pacer::new(R);
-        // nothing captured for 2 s (nothing playing): only silence, ~30 ms behind the clock
-        let s = p.step(ms(2000), 0);
-        assert_eq!((s.real, s.silence, s.drop), (0, ms(1970), 0));
-        // sound resumes: all of it goes out at once, back on the clock
-        let s = p.step(ms(2010), ms(40));
-        assert_eq!((s.real, s.silence, s.drop), (ms(40), 0, 0));
-        assert_eq!(p.written, ms(2010));
+    fn gaps_become_silence_then_it_refills() {
+        let q = queue();
+        let mut inp = Input::new(R, 2, q.clone());
+        let mut mix = vec![0.0f32; ms(10) * 2];
+        push(&q, ms(20), 0.5);
+        inp.pull(&mut mix, ms(10), JITTER_MS);
+        assert!(mix.iter().all(|v| *v == 0.0), "waits until the buffer is full");
+        push(&q, ms(30), 0.5);
+        inp.pull(&mut mix, ms(10), JITTER_MS);
+        assert!(mix.iter().all(|v| (*v - 0.5).abs() < 1e-6));
+        // nothing more arrives (nothing playing): the rest plays, then silence
+        let mut out = Vec::new();
+        for _ in 0..10 {
+            let mut m = vec![0.0f32; ms(10) * 2];
+            inp.pull(&mut m, ms(10), JITTER_MS);
+            out.extend(m);
+        }
+        assert!(out[..ms(30) * 2].iter().all(|v| *v > 0.4));
+        assert!(out[ms(45) * 2..].iter().all(|v| *v == 0.0));
     }
 
     #[test]
-    fn backlog_is_trimmed() {
-        let mut p = Pacer::new(R);
-        p.step(ms(1000), ms(1000));
-        // the capture clock runs fast / a burst arrived: 200 ms more than the wall clock allows
-        let s = p.step(ms(1010), ms(210));
-        assert_eq!(s.real, ms(10));
-        assert_eq!(s.drop, ms(200) - ms(30));
-        assert_eq!(p.written, ms(1010));
+    fn startup_burst_is_skipped() {
+        let q = queue();
+        let mut inp = Input::new(R, 2, q.clone());
+        push(&q, ms(700), 0.5); // PulseAudio hands over a few hundred ms at once
+        let mut mix = vec![0.0f32; ms(5) * 2];
+        inp.pull(&mut mix, ms(5), JITTER_MS);
+        assert!(q.lock().unwrap().len() / 2 <= ms(JITTER_MS as u64), "only the newest is kept");
     }
 
     #[test]
-    fn startup_burst_keeps_the_newest() {
-        let mut p = Pacer::new(R);
-        // ffmpeg connects 300 ms after the origin; PulseAudio handed over 700 ms at once
-        let s = p.step(ms(300), ms(700));
-        assert_eq!((s.drop, s.real, s.silence), (ms(370), ms(300), 0));
-        assert_eq!(p.written, ms(300));
+    fn mixes_converts_rates_and_folds_down_surround() {
+        // 44.1 kHz mono 0.25 and 48 kHz 5.1 with only the centre channel at 0.5
+        let a = queue();
+        a.lock().unwrap().extend(std::iter::repeat_n(0.25f32, 44_100));
+        let b = queue();
+        for _ in 0..R {
+            b.lock().unwrap().extend([0.0, 0.0, 0.5, 0.0, 0.0, 0.0]);
+        }
+        let mut ia = Input::new(44_100, 1, a);
+        let mut ib = Input::new(R, 6, b);
+        let mut mix = vec![0.0f32; ms(10) * 2];
+        ia.pull(&mut mix, ms(10), JITTER_MS);
+        ib.pull(&mut mix, ms(10), JITTER_MS);
+        let want = 0.25 + 0.5 * std::f32::consts::FRAC_1_SQRT_2;
+        assert!(mix.iter().all(|v| (*v - want).abs() < 1e-4), "{:?}", &mix[..4]);
     }
 
     #[test]
     fn tone_beeps_once_per_second() {
-        let loud = |a: u64, b: u64| (a..b).any(|f| tone_at(f, R).abs() > 0.1);
+        let loud = |a: usize, b: usize| (a as u64..b as u64).any(|f| tone_at(f, R).abs() > 0.1);
         assert!(loud(0, ms(100)));
         assert!(!loud(ms(100), ms(1000)));
         assert!(loud(ms(1000), ms(1100)));
+    }
+
+    #[test]
+    fn exclusions() {
+        let v = exclude_list(" Discord.exe|teamspeak||DISCORD, zoom ");
+        assert_eq!(v, ["discord", "teamspeak", "zoom"]);
+        assert!(is_excluded(&["DiscordCanary.exe"], &v));
+        assert!(is_excluded(&["", ".Discord-wrapped"], &v));
+        assert!(!is_excluded(&["firefox", "Firefox"], &v));
+        assert!(!is_excluded(&["discord"], &[]));
+        assert!(is_excluded(&["WEBRTC VoiceEngine"], &exclude_list(DEFAULT_EXCLUDE)));
     }
 
     #[test]
@@ -713,38 +989,42 @@ mod tests {
 
     #[test]
     fn ffmpeg_args_share_one_origin() {
-        let feed = Feed::start(Pcm::Tone, R, 2, Instant::now()).unwrap();
+        let feed = Feed::start(Pcm::Tone, Instant::now(), JITTER_MS).unwrap();
         let port = feed.port;
-        let live = Live { origin: 1_700_000_000.25, feed };
+        let live = Live { origin: 1_700_000_000.25, jitter_s: 0.04, feed, _guards: vec![] };
         let v = live.video_input_opts(0.04);
         assert_eq!(v, ["-use_wallclock_as_timestamps", "1", "-itsoffset", "-1700000000.290000"]);
         let a = live.input_args();
         let i = a.iter().position(|x| x == "-itsoffset").unwrap();
-        assert_eq!(a[i + 1], "-1700000000.260667"); // origin + one 4096-byte packet (10.7 ms)
+        // origin + one 4096-byte packet (10.7 ms) + the jitter buffer (40 ms)
+        assert_eq!(a[i + 1], "-1700000000.300667");
         assert_eq!(a.last().cloned(), Some(format!("tcp://127.0.0.1:{port}")));
         assert!(a.windows(2).any(|w| w == ["-f", "f32le"]));
-        assert!(live.output_args().contains(&"libopus".to_string()));
+        let o = live.output_args();
+        assert!(o.contains(&"libopus".to_string()));
+        assert!(o.contains(&"asetpts=N/SR/TB+STARTPTS".to_string()), "gapless sound track");
     }
 
     #[test]
-    fn tone_feed_serves_paced_pcm() {
+    fn feed_serves_wall_clock_paced_pcm() {
         use std::io::Read;
         let t0 = Instant::now();
-        let feed = Feed::start(Pcm::Tone, R, 2, t0).unwrap();
+        let q = queue();
+        push(&q, R as usize * 2, 0.5);
+        let bus: Bus = Arc::new(Mutex::new(vec![Input::new(R, 2, q)]));
+        let feed = Feed::start(Pcm::Bus(bus), t0, JITTER_MS).unwrap();
         let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, feed.port)).unwrap();
-        thread::sleep(Duration::from_millis(200)); // ffmpeg connects a bit after the origin
         c.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let mut got = Vec::new();
         let mut buf = vec![0u8; 1 << 16];
-        let mut got = 0;
         while t0.elapsed() < Duration::from_millis(600) {
             if let Ok(n) = c.read(&mut buf) {
-                got += n;
+                got.extend_from_slice(&buf[..n]);
             }
         }
-        let secs = got as f64 / (R as f64 * 2.0 * 4.0);
-        // the wall clock's worth since the origin, including the time before connecting
-        assert!((0.55..0.62).contains(&secs), "{secs}");
-        assert_eq!(got % 8, 0);
+        let secs = got.len() as f64 / (R as f64 * 2.0 * 4.0);
+        assert!((0.53..0.62).contains(&secs), "{secs}");
+        assert_eq!(got.len() % 8, 0);
         drop(feed);
     }
 }

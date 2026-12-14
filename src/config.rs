@@ -42,6 +42,11 @@ pub struct Settings {
     pub audio: bool,
     /// Which sounds to share (see sound.rs); empty = the computer's sound.
     pub audio_from: String,
+    /// Keep voice chat apps (`audio_exclude`) and archcast's own players out of "Everything I
+    /// hear", so a friend in the same voice call doesn't hear themselves.
+    pub audio_isolate: bool,
+    /// Voice chat apps to keep out, `|`-separated parts of program names.
+    pub audio_exclude: String,
     /// Ask the router (UPnP) to forward the link's UDP ports while connected. Opt-in.
     pub upnp: bool,
     /// Window theme: dark | light | system.
@@ -82,6 +87,8 @@ impl Default for Settings {
             latency_ms: 0,
             audio: true,
             audio_from: "system".into(),
+            audio_isolate: true,
+            audio_exclude: crate::audio::DEFAULT_EXCLUDE.into(),
             upnp: false,
             theme: "dark".into(),
             ui_scale: 100,
@@ -144,6 +151,8 @@ impl Settings {
                 "settings_version" => version = v.parse().unwrap_or(1),
                 "audio" => s.audio = b,
                 "audio_from" => s.audio_from = crate::sound::to_text(&crate::sound::parse_list(&v)),
+                "audio_isolate" => s.audio_isolate = b,
+                "audio_exclude" => s.audio_exclude = crate::audio::exclude_list(&v).join("|"),
                 "upnp" => s.upnp = b,
                 "theme" if ["dark", "light", "system"].contains(&v.as_str()) => s.theme = v,
                 "ui_scale" => s.ui_scale = v.parse::<u32>().map(|x| x.clamp(70, 200)).unwrap_or(s.ui_scale),
@@ -159,6 +168,9 @@ impl Settings {
         if version < 2 && s.latency_ms == 300 {
             s.latency_ms = 0; // 300 was the old fixed default: switch to automatic
         }
+        if version < 3 && (1..240).contains(&s.latency_ms) {
+            s.latency_ms = 0; // buffers this small made videos and games stutter: automatic
+        }
         s
     }
 
@@ -166,8 +178,8 @@ impl Settings {
         let b = |x: bool| if x { "1" } else { "0" };
         format!(
             "# archcast settings (contains your shared key: keep this file private)\n\
-             settings_version=2\npeer={}\nkey={}\nport={}\nshare={}\nview={}\nfps={}\nbitrate_mbit={}\nmax_width={}\n\
-             monitor={}\nregion={}\nencoder={}\ncodec={}\ntest_source={}\nlatency_ms={}\naudio={}\naudio_from={}\nupnp={}\n\
+             settings_version=3\npeer={}\nkey={}\nport={}\nshare={}\nview={}\nfps={}\nbitrate_mbit={}\nmax_width={}\n\
+             monitor={}\nregion={}\nencoder={}\ncodec={}\ntest_source={}\nlatency_ms={}\naudio={}\naudio_from={}\naudio_isolate={}\naudio_exclude={}\nupnp={}\n\
              theme={}\nui_scale={}\nchat_ttl={}\nclip_clear_s={}\ntime_sync={}\nplugins={}\nlog_level={}\nlog_max={}\n",
             self.peer.trim(),
             self.key.trim(),
@@ -185,6 +197,8 @@ impl Settings {
             self.latency_ms,
             b(self.audio),
             self.audio_from,
+            b(self.audio_isolate),
+            self.audio_exclude,
             b(self.upnp),
             self.theme,
             self.ui_scale,
@@ -336,6 +350,8 @@ mod tests {
             encoder: "nvenc".into(),
             audio: false,
             upnp: true,
+            audio_isolate: false,
+            audio_exclude: "discord|mumble".into(),
             ..Settings::default()
         };
         assert_eq!(Settings::parse(&s.to_text()), s);
@@ -344,5 +360,11 @@ mod tests {
         assert_eq!((old.port, old.monitor.as_str(), old.latency_ms), (7100, "DP-2", 0));
         let custom = Settings::parse("settings_version=2\nlatency_ms=300\n");
         assert_eq!(custom.latency_ms, 300);
+        let tiny = Settings::parse("settings_version=2\nlatency_ms=80\n");
+        assert_eq!(tiny.latency_ms, 0, "too small for videos: back to automatic");
+        let fresh = Settings::parse("fps=30\n");
+        assert!(fresh.audio_isolate && fresh.audio_exclude.contains("discord"), "voice chat kept out by default");
+        let off = Settings::parse("audio_isolate=0\naudio_exclude=Discord.exe| zoom\n");
+        assert_eq!((off.audio_isolate, off.audio_exclude.as_str()), (false, "discord|zoom"));
     }
 }

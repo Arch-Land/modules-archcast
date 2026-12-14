@@ -24,6 +24,7 @@ mod nat;
 mod perf;
 mod plugin;
 mod tailkey;
+mod voice;
 mod proc;
 mod seclog;
 mod sound;
@@ -96,11 +97,16 @@ OPTIONS (default: from the settings file, which the GUI also uses):
   --no-audio        share/connect: don't send sound (default: send it)
   --audio-from L    which sounds, joined by |: system, mic, app:NAME, stream:APP:TITLE
                     (default system = everything I hear; see `archcast sounds`)
+  --audio-exclude L apps kept out of everything I hear, joined by | (default: Discord,
+                    TeamSpeak, Mumble, Zoom, Teams, ... so a friend in your voice call doesn't
+                    hear themselves; archcast's own players are always kept out)
+  --no-audio-isolation  share everything I hear, voice chat apps included
   --no-share / --no-view   connect: start with sharing / watching off
+  --voice           start with voice chat on (my microphone, end-to-end encrypted)
   --no-time-check   don't compare my clock with GitHub's HTTPS time before connecting
   --upnp            ask my router (UPnP) to forward the UDP ports while connected
-  --latency MS|auto video buffer for retransmissions (default auto: ~4x the measured round trip,
-                    min 80 ms; set e.g. 400 if the video stutters on a bad connection)
+  --latency MS|auto video buffer for retransmissions (default auto: ~4x the measured round trip
+                    + 160 ms, min 240 ms; set e.g. 600 if the video still stutters)
   --out FILE        record: output file (default archcast-<time>.mkv)
   --seconds N       share: quit N seconds after the stream started (tests)
   --bind IP         local IP to bind (same-PC tests)
@@ -127,6 +133,7 @@ struct Run {
     out: Option<String>,
     bind: Option<IpAddr>,
     gui_child: bool,
+    voice: bool,
     no_share: bool,
     no_view: bool,
 }
@@ -250,7 +257,7 @@ fn exit(r: Result<(), String>) -> ExitCode {
 }
 
 fn parse(mode: Mode, args: &[String], mut s: Settings) -> Result<Run, String> {
-    let mut r = Run { mode, peer: None, s: Settings::default(), seconds: None, out: None, bind: None, gui_child: false, no_share: false, no_view: false };
+    let mut r = Run { mode, peer: None, s: Settings::default(), seconds: None, out: None, bind: None, gui_child: false, voice: false, no_share: false, no_view: false };
     if let Ok(k) = env::var("ARCHCAST_KEY")
         && !k.trim().is_empty() {
             s.key = k;
@@ -287,8 +294,14 @@ fn parse(mode: Mode, args: &[String], mut s: Settings) -> Result<Run, String> {
             "--test-source" => s.test_source = true,
             "--no-audio" => s.audio = false,
             "--audio-from" => s.audio_from = crate::sound::to_text(&crate::sound::parse_list(&val(a)?)),
+            "--audio-exclude" => {
+                s.audio_exclude = audio::exclude_list(&val(a)?).join("|");
+                s.audio_isolate = true;
+            }
+            "--no-audio-isolation" => s.audio_isolate = false,
             "--upnp" => s.upnp = true,
             "--no-time-check" => s.time_sync = false,
+            "--voice" => r.voice = true,
             "--seconds" => r.seconds = Some(num(&val(a)?, a)?),
             "--out" => r.out = Some(val(a)?),
             "--gui-child" => r.gui_child = true,
@@ -378,6 +391,8 @@ fn run(r: Run) -> Result<(), String> {
         record_to: r.out.clone().filter(|_| r.mode == Mode::Record),
         audio: s.audio,
         audio_from: s.audio_from.clone(),
+        audio_isolate: s.audio_isolate,
+        audio_exclude: s.audio_exclude.clone(),
     };
     eprintln!(
         "[archcast] {VERSION}: {} with {peer_ip} (key check code {})",
@@ -400,7 +415,11 @@ fn run(r: Run) -> Result<(), String> {
         .map_err(|e| format!("cannot open the network link: {e}"))?;
     let (chat_tx, chat_cmds) = mpsc::channel::<String>();
     let (ctl_tx, ctl_cmds) = mpsc::channel::<String>();
-    let commands = r.gui_child.then(|| gui_commands(chat_tx, ctl_tx));
+    let (voice_tx, voice_cmds) = mpsc::channel::<String>();
+    if r.voice {
+        let _ = voice_tx.send("on".into());
+    }
+    let commands = r.gui_child.then(|| gui_commands(chat_tx, ctl_tx, voice_tx));
 
     let mut recorded = false;
     thread::scope(|sc| {
@@ -410,6 +429,7 @@ fn run(r: Run) -> Result<(), String> {
         let (link_ref, key) = (&link, s.key.clone());
         sc.spawn(move || session_loop(link_ref, &key, chat_cmds));
         sc.spawn(move || control::control_loop(link_ref, ctl_cmds));
+        sc.spawn(move || voice::voice_loop(link_ref, voice_cmds));
         // CLI: quit once there is nothing left to do (record finished, video window closed in
         // `view` mode). GUI child: until the GUI says stop.
         loop {
@@ -469,7 +489,7 @@ fn clock_check() {
 
 /// GUI child: the GUI writes "share on|off" / "view on|off" lines to our stdin; closing stdin
 /// (Disconnect button, GUI exit or crash) stops everything.
-fn gui_commands(chat: mpsc::Sender<String>, ctl: mpsc::Sender<String>) -> mpsc::Receiver<(u8, bool)> {
+fn gui_commands(chat: mpsc::Sender<String>, ctl: mpsc::Sender<String>, voice: mpsc::Sender<String>) -> mpsc::Receiver<(u8, bool)> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         for line in io::stdin().lock().lines() {
@@ -493,6 +513,10 @@ fn gui_commands(chat: mpsc::Sender<String>, ctl: mpsc::Sender<String>) -> mpsc::
                 }
                 l if l.starts_with("ctl ") => {
                     let _ = ctl.send(l["ctl ".len()..].to_string());
+                    continue;
+                }
+                l if l.starts_with("voice ") => {
+                    let _ = voice.send(l["voice ".len()..].to_string());
                     continue;
                 }
                 l if l.starts_with("source ") => {
@@ -848,6 +872,8 @@ fn doctor() -> Result<(), String> {
             record_to: None,
             audio: true,
             audio_from: String::new(),
+            audio_isolate: true,
+            audio_exclude: String::new(),
         };
         let report = media::encoder_report(&m);
         let best = report.iter().find(|(_, ok)| *ok).map(|(e, _)| e.label()).unwrap_or_default();

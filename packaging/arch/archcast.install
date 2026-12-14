@@ -1,0 +1,8 @@
+post_install() {
+  # apply the socket buffer limit now (it is applied at every boot anyway)
+  sysctl -q --load=/usr/lib/sysctl.d/60-archcast.conf || true
+}
+
+post_upgrade() {
+  post_install
+}

@@ -71,6 +71,8 @@ struct Live {
     perf_done: usize,
     /// Tailnet key handover: "waiting IP", "code CODE IP NAME", "saved CODE", "cancelled", "error ...".
     tailkey: String,
+    /// Voice chat: "on|off MUTED HEARING" or "error ...".
+    voice: String,
     chat: ChatQueue,
 }
 
@@ -191,6 +193,7 @@ fn pump_lines(mut r: Box<dyn Read + Send>, live: Arc<Mutex<Live>>, log: Log, ctx
                     "peerinfo" if value.len() <= 4096 => l.peerinfo = value.into(),
                     "speed" => l.speed = value.into(),
                     "tailkey" => l.tailkey = value.into(),
+                    "voice" => l.voice = value.into(),
                     "perf" if l.perf.len() < 100 => {
                         l.perf.push(value.into());
                         l.perf_done += 1;
@@ -476,10 +479,15 @@ struct App {
     /// My hardware summary went to the friend on this connection.
     info_sent: bool,
     sound_choices: Vec<crate::sound::Pick>,
+    /// Settings > Sound: the "apps kept out" field while it is being typed in.
+    exclude_edit: Option<String>,
     plugins: Option<Vec<Result<crate::plugin::Plugin, (String, String)>>>,
     plugin_job: Option<(String, Session)>,
     plugin_msg: String,
     tailkey: Option<Session>,
+    /// Voice chat (never saved: off at every start, for privacy).
+    voice_on: bool,
+    voice_muted: bool,
 }
 
 impl App {
@@ -518,10 +526,13 @@ impl App {
             link_mbit: None,
             info_sent: false,
             sound_choices: Vec::new(),
+            exclude_edit: None,
             plugins: None,
             plugin_job: None,
             plugin_msg: String::new(),
             tailkey: None,
+            voice_on: false,
+            voice_muted: false,
         }
     }
 
@@ -599,6 +610,14 @@ impl App {
         }
         if !s.audio_from.is_empty() {
             a.extend(["--audio-from".into(), s.audio_from.clone()]);
+        }
+        if s.audio_isolate {
+            a.extend(["--audio-exclude".into(), s.audio_exclude.clone()]);
+        } else {
+            a.push("--no-audio-isolation".into());
+        }
+        if self.voice_on && !self.voice_muted {
+            a.push("--voice".into());
         }
         if s.upnp {
             a.push("--upnp".into());
@@ -810,6 +829,8 @@ impl App {
             });
             self.source_ui(ui);
         });
+        ui.add_space(8.0);
+        self.voice_card(ui);
         ui.add_space(12.0);
 
         ui.horizontal(|ui| {
@@ -917,6 +938,51 @@ impl App {
                 sess.send(&format!("source {spec}"));
             }
         }
+    }
+
+    fn voice_card(&mut self, ui: &mut egui::Ui) {
+        let state = self.live().map(|l| l.voice).unwrap_or_default();
+        card(ui, "Voice chat", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let label = if self.voice_on { "Voice chat on" } else { "Voice chat" };
+                let on = ui
+                    .toggle_value(&mut self.voice_on, label)
+                    .on_hover_text("Talk with your friend (end-to-end encrypted). Your microphone is used only while this is on and you are not muted.")
+                    .changed();
+                let mute = ui.add_enabled(self.voice_on, egui::Button::new(if self.voice_muted { "Unmute" } else { "Mute" }).selected(self.voice_muted)).clicked();
+                if mute {
+                    self.voice_muted = !self.voice_muted;
+                }
+                if let Some(sess) = self.session.as_mut().filter(|s| s.ended.is_none()) {
+                    if on {
+                        sess.send(if self.voice_on { "voice on" } else { "voice off" });
+                        if self.voice_on {
+                            sess.send(if self.voice_muted { "voice mute" } else { "voice unmute" });
+                        }
+                    }
+                    if mute {
+                        sess.send(if self.voice_muted { "voice mute" } else { "voice unmute" });
+                    }
+                }
+                let mut w = state.split(' ');
+                match (w.next(), w.next(), w.next()) {
+                    (Some("error"), _, _) => {
+                        ui.colored_label(AMBER, state.trim_start_matches("error ").to_string());
+                    }
+                    (Some("on"), Some(m), Some(h)) => {
+                        ui.label(if m == "1" { "mic off" } else { "mic live" });
+                        if h == "1" {
+                            pill(ui, "friend talking", GREEN);
+                        }
+                    }
+                    _ if self.voice_on && self.session.is_none() => {
+                        ui.label("starts when you connect");
+                    }
+                    _ => {}
+                }
+            });
+            hint(ui, "Your friend hears you only when they have voice chat on too. Nothing is recorded.");
+        });
     }
 
     fn status_card(&mut self, ui: &mut egui::Ui) {
@@ -1293,6 +1359,40 @@ impl App {
                 self.s.audio_from = sound::to_text(&picked);
             }
         }
+        card(ui, "Voice calls: don't send my friend's voice back", |ui| {
+            hint(
+                ui,
+                "If you two talk on Discord (or another voice app) while you share, your friend's voice comes out of \
+                 your PC: without this, \"Everything I hear\" would send it straight back and they would hear themselves.",
+            );
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.checkbox(&mut self.s.audio_isolate, "Keep voice chat apps and archcast's own players out of \"Everything I hear\"");
+                ui.add_enabled_ui(self.s.audio_isolate, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Apps kept out");
+                        let shown = self.s.audio_exclude.replace('|', ", ");
+                        let text = self.exclude_edit.get_or_insert(shown);
+                        let r = ui.add(egui::TextEdit::singleline(text).desired_width(360.0))
+                            .on_hover_text("Parts of program names, separated by commas. \"discord\" also covers Discord PTB and Canary.");
+                        if r.changed() {
+                            self.s.audio_exclude = crate::audio::exclude_list(text).join("|");
+                        }
+                        if !r.has_focus() {
+                            self.exclude_edit = None; // shown tidied up from the setting again
+                        }
+                        if ui.button("Default").clicked() {
+                            self.s.audio_exclude = crate::audio::DEFAULT_EXCLUDE.into();
+                            self.exclude_edit = None;
+                        }
+                    });
+                });
+            });
+            hint(
+                ui,
+                "archcast's own players (the friend's video and voice) are always left out then. Apps you tick above by \
+                 name are always shared. In a browser, a call and a video are the same app: use the desktop app for the call.",
+            );
+        });
     }
 
     fn settings_general(&mut self, ui: &mut egui::Ui) {
@@ -1483,8 +1583,12 @@ impl App {
                     ui.label("Video buffer");
                     ui.horizontal(|ui| {
                         let mut auto = self.s.latency_ms == 0;
-                        if ui.checkbox(&mut auto, "automatic").on_hover_text("About 4x the measured round trip (min 80 ms)").changed() {
-                            self.s.latency_ms = if auto { 0 } else { 300 };
+                        if ui.checkbox(&mut auto, "automatic")
+                            .on_hover_text("Room to resend lost packets: about 4x the measured round trip + 160 ms (min 240 ms). \
+                                            Smaller stutters with fast-moving pictures; game mode makes it as small as it can.")
+                            .changed()
+                        {
+                            self.s.latency_ms = if auto { 0 } else { 400 };
                         }
                         if !auto {
                             ui.add(egui::DragValue::new(&mut self.s.latency_ms).range(40..=3000).suffix(" ms"));

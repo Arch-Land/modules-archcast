@@ -7,7 +7,8 @@ description = "Direct, encrypted peer-to-peer screen sharing between two people 
 license = "UNLICENSED"
 
 # GUI: egui/eframe (OpenGL backend). Link authentication: RustCrypto hmac/sha2, OS randomness:
-# getrandom, clean Ctrl+C: ctrlc. Router port forwarding (opt-in): igd-next (UPnP). Video: external ffmpeg/ffplay (+ wf-recorder on Linux).
+# getrandom, clean Ctrl+C: ctrlc. Router port forwarding (opt-in): igd-next (UPnP). Large UDP socket
+# buffers for the media relay: socket2. Video: external ffmpeg/ffplay (+ wf-recorder on Linux).
 # Sound: ffmpeg on Linux (PulseAudio/PipeWire); cpal (WASAPI loopback) on Windows.
 [dependencies]
 ctrlc = { version = "3.5.3", features = ["termination"] }
@@ -23,6 +24,7 @@ x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
 chacha20poly1305 = "0.11.0"
 hkdf = "0.13.0"
 zeroize = "1.9.2"
+socket2 = "0.6.7"
 
 [target.'cfg(windows)'.dependencies]
 cpal = "0.18.2"
